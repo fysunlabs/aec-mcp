@@ -37,10 +37,10 @@ export const SEL = {
   // T-H2 live 校准（2026-12-01，新后台）：可见标题 = .title-editor__input .ProseMirror（#title 是
   // visibility:hidden 的背书字段）；正文 = .view.rich_media_content .ProseMirror；
   // 摘要 = #js_description（旧 #digest 不在）；保存 = 「保存为草稿」按钮（无 id）。
-  title: '.title-editor__input .ProseMirror, #title, textarea[placeholder*="标题"]',
+  title: '.title-editor__input .ProseMirror',
   author: '#author',
-  digest: '#js_description, #digest, textarea[placeholder*="摘要"]',
-  body: '.view.rich_media_content .ProseMirror, .ProseMirror[contenteditable="true"], #js_editor .edui-body-container',
+  digest: '#js_description',
+  body: '.view.rich_media_content .ProseMirror',
   upload_input: 'input[type="file"][accept*="image"]',
   save_btn: 'button:has-text("保存为草稿"), #js_save, .weui-desktop-btn_primary:has-text("保存")',
   publish_btn: 'button.mass_send, .tool_area .js_publish, button:has-text("发表")',
