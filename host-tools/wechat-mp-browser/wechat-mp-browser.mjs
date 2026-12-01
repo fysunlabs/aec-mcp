@@ -198,14 +198,19 @@ async function fillIfPresent(page, sel, value, label) {
  * 任一步骤 DOM 缺失 → cover:'skipped' + reason（如实，不伪造；require_cover 时 fail-closed）。
  */
 export async function setCoverFromContent(page) {
-  const trigger = await firstLocator(page, SEL.cover_from_content, { timeout: 6000 });
-  if (!trigger) return { cover: 'skipped', reason: 'cover_trigger_not_found' };
-  await trigger.evaluate(el => {
+  // 真机校准（2026-12-01，draft 100000013）：.js_selectCoverFromContent 是隐藏模板
+  //（3 个槽位 display:none）——Playwright visible 等待必失败；按 T-H2 §封面配方原义
+  // 用 jQuery .trigger('click')（对隐藏元素同样派发 handler）。
+  const clicked = await page.evaluate(() => {
+    const el = document.querySelector('.js_selectCoverFromContent');
+    if (!el) return { ok: false, reason: 'cover_trigger_not_found' };
     const jq = window.jQuery || window.$;
-    if (!jq) throw new Error('jQuery missing');
-    jq(el).trigger('click');
+    if (!jq) return { ok: false, reason: 'jquery_missing' };
+    jq(el).first().trigger('click');
+    return { ok: true };
   });
-  await page.waitForTimeout(1200);
+  if (!clicked.ok) return { cover: 'skipped', reason: clicked.reason };
+  await page.waitForTimeout(1500);
   const walked = await page.evaluate(() => {
     const root = document.querySelector('#vue_app') && document.querySelector('#vue_app').__vue__;
     if (!root) return { ok: false, reason: 'vue_app_missing' };
@@ -229,35 +234,39 @@ export async function setCoverFromContent(page) {
     return { ok: true };
   });
   if (!walked.ok) return { cover: 'skipped', reason: walked.reason };
-  await page.waitForTimeout(1200);
-  const okBtn = await firstLocator(page, SEL.cover_confirm_btn, { timeout: 8000 });
-  if (okBtn) {
-    await okBtn.click();
-  } else {
-    // 「确认」按钮没渲染时的回退：sure() 只 $emit，需根 coverDialog 直接 sure()。
-    const sured = await page.evaluate(() => {
-      const root = document.querySelector('#vue_app') && document.querySelector('#vue_app').__vue__;
-      if (!root) return false;
-      const find = name => {
-        const stack = [root];
-        while (stack.length) {
-          const v = stack.shift();
-          if (v && v.$options && v.$options.name === name) return v;
-          if (v && v.$children && v.$children.length) stack.push(...v.$children);
-        }
-        return null;
-      };
-      const cover = find('mp-cover-dialog');
-      if (cover && typeof cover.sure === 'function') { cover.sure(); return true; }
-      return false;
-    });
-    if (!sured) return { cover: 'skipped', reason: 'cover_confirm_missing' };
-  }
-  return { cover: 'set', reason: null };
+  await page.waitForTimeout(1500);
+  // coverDialog（mp-cover-dialog）的「确认」= sure()（仅 $emit）——优先点真实「确认」
+  // 按钮（可见则点之），不可见时 jQuery trigger 兜底，最后回退根组件 sure()。
+  const confirmed = await page.evaluate(() => {
+    const jq = window.jQuery || window.$;
+    const btn = [...document.querySelectorAll('.weui-desktop-dialog__wrp button, .dialog_wrp button')]
+      .filter(d => d.offsetParent !== null || getComputedStyle(d).display !== 'none')
+      .find(b => /^(确认|确 定|好)$/.test((b.innerText || '').trim()));
+    if (btn) { btn.click(); return { how: 'real-button' }; }
+    const anyBtn = document.querySelector('.weui-desktop-dialog__wrp button.weui-desktop-btn_primary, .dialog_wrp button.weui-desktop-btn_primary');
+    if (anyBtn && jq) { jq(anyBtn).trigger('click'); return { how: 'jq-trigger' }; }
+    const root = document.querySelector('#vue_app') && document.querySelector('#vue_app').__vue__;
+    const find = name => {
+      const stack = [root];
+      while (stack.length) {
+        const v = stack.shift();
+        if (v && v.$options && v.$options.name === name) return v;
+        if (v && v.$children && v.$children.length) stack.push(...v.$children);
+      }
+      return null;
+    };
+    const cover = find('mp-cover-dialog');
+    if (cover && typeof cover.sure === 'function') { cover.sure(); return { how: 'root-sure' }; }
+    return { how: null };
+  });
+  if (!confirmed.how) return { cover: 'skipped', reason: 'cover_confirm_missing' };
+  await page.waitForTimeout(1000);
+  return { cover: 'set', reason: null, confirm: confirmed.how };
 }
 
-/** has_cover 复核（保存草稿后走 appmsg?action=list_ex）。JSON 端点为 best-effort——
- *  live gate 校准点；解析失败 → has_cover:'unknown'（不伪造，require-cover 时 fail-closed）。 */
+/** has_cover 复核（保存草稿后走 appmsg?action=list_ex）。真机校准（2026-12-01，
+ *  draft 100000013）：字段名是 `cover`（mmbiz URL，非空即有封面），无 has_cover 布尔。
+ *  JSON 端点 best-effort——解析失败 → has_cover:'unknown'（不伪造，require-cover 时 fail-closed）。 */
 export async function verifyHasCover(page, draft_id) {
   try {
     return await page.evaluate(async id => {
@@ -267,7 +276,8 @@ export async function verifyHasCover(page, draft_id) {
       const list = j.app_msg_list || j.appmsg_info || [];
       const item = list.find(x => String(x.appmsgid ?? x.app_id ?? '') === String(id));
       if (!item) return { has_cover: 'unknown', detail: 'draft_not_in_list' };
-      return { has_cover: Boolean(item.cover_url || item.has_cover), cover: item.cover_url ?? null };
+      const coverUrl = item.cover || item.cover_url || '';
+      return { has_cover: Boolean(coverUrl), cover: coverUrl };
     }, draft_id);
   } catch (e) {
     return { has_cover: 'unknown', detail: String(e?.message || e).slice(0, 120) };
@@ -321,14 +331,6 @@ export async function createDraft(page, { title, author = '', digest = '', html 
     uploaded++;
     await page.waitForTimeout(4000);
   }
-  // Phase1-02：封面——有配图才走 Vue 链；失败 fail-closed（1.1.0 包要求 has_cover）。
-  let coverInfo = { cover: 'none', reason: 'no_visuals' };
-  if (uploaded > 0) {
-    coverInfo = await setCoverFromContent(page);
-    if (coverInfo.cover !== 'set' && require_cover) {
-      throw mpError('cover_not_set', `封面未设置：${coverInfo.reason}——require_cover 下不保存草稿（1.1.0 包要求 has_cover）`, coverInfo);
-    }
-  }
   const save = await firstLocator(page, SEL.save_btn);
   if (!save) throw mpError('editor_not_found', '保存按钮未找到——先人工核对 SEL');
   await save.click();
@@ -338,7 +340,26 @@ export async function createDraft(page, { title, author = '', digest = '', html 
   const m = url.match(/[?&](?:id|appmsgid)=(\d+)/) || '';
   const draft_id = m ? (m[1] ?? null) : null;
   if (!draft_id) throw mpError('editor_not_found', `保存后未取得 draft_id（url=${url.slice(0, 120)}）`);
-  // Phase1-02：has_cover 复核（保存后 list_ex；unknown 不硬失败，回执如实带出）。
+  // Phase1-02 封面（真机校准 2026-12-01，draft 100000013）：.js_selectCoverFromContent
+  // 只在重开的编辑页渲染（首次创建页不出现）——封面链在保存取 id 后重开编辑页驱动。
+  let coverInfo = { cover: 'none', reason: 'no_visuals' };
+  if (uploaded > 0) {
+    await gotoMpWithToken(page, `${MP_HOME}cgi-bin/appmsg?action=edit&type=77&id=${encodeURIComponent(draft_id)}&appmsgid=${encodeURIComponent(draft_id)}`);
+    if (await firstLocator(page, SEL.title, { timeout: 30_000 })) {
+      coverInfo = await setCoverFromContent(page);
+      if (coverInfo.cover === 'set') {
+        const save2 = await firstLocator(page, SEL.save_btn);
+        if (save2) {
+          await save2.click();
+          await page.waitForTimeout(2000);
+        } else coverInfo = { ...coverInfo, save2: 'save_btn_missing' };
+      }
+    } else coverInfo = { cover: 'skipped', reason: 'reopen_editor_not_ready' };
+    if (coverInfo.cover !== 'set' && require_cover) {
+      throw mpError('cover_not_set', `封面未设置：${coverInfo.reason}——require_cover 下不返回成功（1.1.0 包要求 has_cover）`, coverInfo);
+    }
+  }
+  // has_cover 复核（list_ex JSON；unknown 不硬失败，回执如实带出）。
   const coverCheck = uploaded > 0 ? await verifyHasCover(page, draft_id) : { has_cover: 'none' };
   return { draft_id, visuals_uploaded: uploaded, url, cover: { ...coverInfo, ...coverCheck } };
 }
