@@ -34,13 +34,16 @@ const MP_HOME = 'https://mp.weixin.qq.com/';
 // —— 选择器集中一处（live gate 校准点；全部 mp.weixin.qq.com 后台） ——
 export const SEL = {
   login_qr: '.login__type__container__scan,.qrcode,[class*="login_qrc"]',
-  title: '#title, textarea[placeholder*="标题"]',
+  // T-H2 live 校准（2026-12-01，新后台）：可见标题 = .title-editor__input .ProseMirror（#title 是
+  // visibility:hidden 的背书字段）；正文 = .view.rich_media_content .ProseMirror；
+  // 摘要 = #js_description（旧 #digest 不在）；保存 = 「保存为草稿」按钮（无 id）。
+  title: '.title-editor__input .ProseMirror, #title, textarea[placeholder*="标题"]',
   author: '#author',
-  digest: '#digest, textarea[placeholder*="摘要"]',
-  body: '.ProseMirror[contenteditable="true"], #js_editor .edui-body-container',
+  digest: '#js_description, #digest, textarea[placeholder*="摘要"]',
+  body: '.view.rich_media_content .ProseMirror, .ProseMirror[contenteditable="true"], #js_editor .edui-body-container',
   upload_input: 'input[type="file"][accept*="image"]',
-  save_btn: '#js_save, .weui-desktop-btn_primary:has-text("保存")',
-  publish_btn: '.tool_area .js_publish, button:has-text("发表")',
+  save_btn: 'button:has-text("保存为草稿"), #js_save, .weui-desktop-btn_primary:has-text("保存")',
+  publish_btn: 'button.mass_send, .tool_area .js_publish, button:has-text("发表")',
   confirm_dialog: '.weui-desktop-dialog_wrp:visible',
   confirm_ok: '.weui-desktop-dialog_wrp:visible .weui-desktop-btn_primary',
   publish_list_row: '.weui-desktop-panel__bd .font_keep, .js_appmsg_item',
@@ -181,9 +184,21 @@ export async function createDraft(page, { title, author = '', digest = '', html 
   const body = await firstLocator(page, SEL.body);
   if (!body) throw mpError('editor_not_found', '正文编辑区未找到（ProseMirror/ueditor）——先人工核对 SEL');
   await body.click();
-  await page.keyboard.insertText
-    ? await page.keyboard.insertText(String(html || ''))
-    : await body.evaluate((el, h) => { el.innerHTML = h; }, String(html || ''));
+  const htmlText = String(html || '');
+  const isPm = await body.evaluate(el => el.classList.contains('ProseMirror')).catch(() => false);
+  if (isPm) {
+    // T-H2 live 校准：ProseMirror 不吃 innerHTML 直改（会被 PM 状态重绘）——走 paste(text/html)。
+    await body.evaluate((el, h) => {
+      const dt = new DataTransfer();
+      dt.setData('text/html', h);
+      dt.setData('text/plain', h.replace(/<[^>]+>/g, ' '));
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, htmlText);
+  } else {
+    await page.keyboard.insertText
+      ? await page.keyboard.insertText(htmlText)
+      : await body.evaluate((el, h) => { el.innerHTML = h; }, htmlText);
+  }
   let uploaded = 0;
   for (const img of (Array.isArray(visuals) ? visuals : [])) {
     const input = await firstLocator(page, SEL.upload_input, { timeout: 5000 });
