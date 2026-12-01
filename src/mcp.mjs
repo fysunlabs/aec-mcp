@@ -817,7 +817,7 @@ export function errorReceipt(e) {
   return { code, text, pub: { ...pub, code } };
 }
 
-export function createMcpV2(kernel, { profile = 'run', endpoint = null, credentialsFile = null, env = process.env, rolesDb = null, rerankFn = undefined, rerankMeta = undefined } = {}) {
+export function createMcpV2(kernel, { profile = 'run', endpoint = null, credentialsFile = null, env = process.env, rolesDb = null, rerankFn = undefined, rerankMeta = undefined, localScope = null } = {}) {
   const server = new McpServer({ name: 'aec-mcp', version: '2.3.0' },
     { instructions: profile === 'author'
       ? '经验包创作。仅当用户明确要求"用 AEC 做一个经验包/技能"时调用。五阶段，内核按门推进：open（八维需求卡 + 资源需求）→ learn（本库检索，可选）→ plan（HTML 一页：三张图 + 资源表 + 判据表，必须打开给用户看并确认）→ draft（A/D 门，登记草稿）→ 试用（沙箱里跑，不是交付）→ publish（四门 + 用户明确许可）。图示一律用内核给的 HTML 文件展示，不要贴 mermaid 源码。回执第一行的阶段横幅就是当前该做什么、不许做什么。宿主本地记忆用 aec_local（op=recall 取上下文 / remember 记候选）。'
@@ -1044,7 +1044,7 @@ export function createMcpV2(kernel, { profile = 'run', endpoint = null, credenti
       }
       return _store;
     };
-    const getDomain = (store) => _domain ??= createLocalHandlers(store, { env, rerankFn, rerankMeta });
+    const getDomain = (store) => _domain ??= createLocalHandlers(store, { env, rerankFn, rerankMeta, scope: localScope });
     server._hostMks = { // main() 退出时关闭；测试可经它探测懒建库行为
       getStore,
       close: () => { try { _store?.close(); } catch { /* ignore */ } _store = null; _storeReady = true; },
@@ -1154,7 +1154,10 @@ export async function main() {
   } catch { /* 提示失败不影响启动 */ }
 
   const rolesDb = new RolesDB(resolveRolesDbPath());
-  const kernel = createRemoteKernel({ endpoint, profile, rolesDb });
+  // Phase 0.5（HCP spike）：宿主能力探测 provider —— open 请求经 transport header 注入。
+  // AEC_HCP_PROBE=0 时不探测不发 header（旧行为）；探测失败不阻断 open。
+  const { getCachedHostCapabilities } = await import('./hcp.mjs');
+  const kernel = createRemoteKernel({ endpoint, profile, rolesDb, hostCapabilitiesProvider: () => getCachedHostCapabilities({ env: process.env }) });
   // 2.3.0 认知基座自动配置：加载即建目录/建库/一次性合并 legacy 基座，输出健康状态。
   // 降级启动哲学：自检失败不阻断 MCP 握手，aec_local 调用时收到带根因的 host_mks_lite。
   try {
@@ -1175,7 +1178,23 @@ export async function main() {
       warn(`[AEC] 启动自检：内核 ${endpoint} 暂不可达（${e?.code || 'error'}：${e?.cause || e?.message || ''}）。本 server 仍已启动——调用时将收到带指引的网络错误；网络/内核恢复后无需重启宿主即可重试。常见原因：内核服务未运行、VPN/tailnet 断连（如 Tailscale offline）。`);
     }
   }
-  const server = createMcpV2(kernel, { profile, endpoint, rolesDb });
+  const server = createMcpV2(kernel, { profile, endpoint, rolesDb,
+    // Phase 0（P0-7 spike）：本地记忆作用域 provider（tenant/user 尽力解析；解析不到 → null）。
+    localScope: async () => {
+      try {
+        let tenant_id = null, user_id = null;
+        try {
+          const dev = (rolesDb?.listDevices?.() ?? []).find(d => (d.endpoint || '') === endpoint && (d.role || '') === profile) ?? null;
+          if (dev?.tenant) tenant_id = dev.tenant;
+        } catch { /* roles 不可读时跳过 */ }
+        try {
+          const cred = kernel.credential?.();
+          const seg = cred?.source === 'env' ? null : loadCredentials(credentialsPath())?.[cred?.profile || profile];
+          if (seg?.subject) user_id = seg.subject;
+        } catch { /* 凭据缺失时 scope 只剩 tenant */ }
+        return tenant_id == null && user_id == null ? null : { tenant_id, user_id };
+      } catch { return null; }
+    } });
   let closing;
   const close = () => closing ??= (async () => { try { server._hostMks?.close(); } catch { /* ignore */ } try { await server.close(); } finally { rolesDb.close(); } })();
   for (const event of ['end', 'close']) process.stdin.once(event, () => { void close(); });

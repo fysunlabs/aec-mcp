@@ -177,14 +177,17 @@ export function inlineExtractionFile(args = {}) {
 }
 
 // --- remote kernel ---------------------------------------------------------
-export function createRemoteKernel({ endpoint, profile = 'run', credentialsFile = null, env = process.env, rolesDb = null }) {
+export function createRemoteKernel({ endpoint, profile = 'run', credentialsFile = null, env = process.env, rolesDb = null, hostCapabilitiesProvider = null }) {
   const url = validateEndpoint(endpoint);
   const credential = () => resolveApiKey({ profile, env, credentialsFile });
-  const post = (apiKey, path, args) => safeFetch(new URL(path, url), {
+  const post = (apiKey, path, args, extraHeaders = null) => safeFetch(new URL(path, url), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       authorization: `Bearer ${apiKey}`,
+      // Phase 0.5（HCP spike）：open 请求可带宿主能力快照（base64url JSON，≤64KB）。
+      // 内核侧 AEC_HCP_ENFORCE 门控消费；旧内核忽略未知 header，行为不变。
+      ...(extraHeaders || {}),
     },
     body: JSON.stringify(args),
   });
@@ -199,13 +202,23 @@ export function createRemoteKernel({ endpoint, profile = 'run', credentialsFile 
       requireThat(allowed.includes(op), 'invalid_op', `远程内核不支持 ${name} op=${op}`);
       const path = isAuthor ? `/aec/v2/author/${op}` : `/aec/v2/${op}`;
       const cred = credential(); // 无密钥在这里即抛 api_key_required：业务调用之前
+      // Phase 0.5（HCP spike）：仅 open 注入 capabilities header；探测失败/关闭 → 无 header。
+      let extraHeaders = null;
+      if (!isAuthor && op === 'open' && hostCapabilitiesProvider) {
+        try {
+          const caps = await hostCapabilitiesProvider();
+          if (caps && typeof caps === 'object') {
+            extraHeaders = { 'x-aec-host-capabilities': Buffer.from(JSON.stringify(caps), 'utf8').toString('base64url') };
+          }
+        } catch { /* 能力探测失败不阻断 open（内核按未提供处理） */ }
+      }
       let res, body;
       // 网络类失败用同一凭证原样重试一次；仍失败抛 typed network_error。
       // 鉴权失败（401/403）没有任何客户端侧重试/重绑——密钥是用户持有的，
       // 失败原因必须如实交给模型转告用户。
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          res = await post(cred.api_key, path, args);
+          res = await post(cred.api_key, path, args, extraHeaders);
           body = await res.json().catch(() => ({}));
           break;
         } catch (e) {

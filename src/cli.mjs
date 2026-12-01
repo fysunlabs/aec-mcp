@@ -113,6 +113,52 @@ if (cmd === 'roles') {
     const i = arr.indexOf(flag);
     return i >= 0 ? arr[i + 1] : undefined;
   }
+} else if (cmd === 'tool') {
+  // Phase 0.6（HTR spike）：宿主工具资产 CLI 骨架 —— list|install|verify|health|remove。
+  // install 默认 dry-run（--confirm 才真实写入）；remove 也必须 --confirm（不静默卸载）。
+  // 凭据不在此命令面：vault 走 aec_local.describe(aspect="credentials") 与专用 keychain 流程。
+  const { HostToolStore } = await import('./tools/store.mjs');
+  const { HostMksStore, resolveHostMksPath } = await import('./mks/store.mjs');
+  const die = (msg, code = 2) => { process.stderr.write(`[aec-mcp tool] ${msg}\n`); process.exit(code); };
+  const sub = process.argv[3] || 'list';
+  const args = process.argv.slice(4);
+  const valueOfT = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+  const confirm = args.includes('--confirm');
+  const ref = args.find(a => !a.startsWith('--'));
+  const [toolId, toolVersion] = (ref || '').split('@');
+  let mks = null;
+  try {
+    mks = new HostMksStore({ path: resolveHostMksPath(), env: process.env });
+    const tools = new HostToolStore({ db: mks.db, env: process.env });
+    if (sub === 'list') {
+      console.log(JSON.stringify({ ok: true, tools: tools.list({ tool_id: toolId || null }) }, null, 2));
+    } else if (sub === 'install') {
+      const source = valueOfT('--source');
+      if (!toolId || !toolVersion) die('install 需要 <tool_id>@<version> 与 --source <dir>');
+      const res = tools.install({
+        tool_id: toolId, version: toolVersion, sourceDir: source,
+        kind: valueOfT('--kind') || 'script', entrypoint: valueOfT('--entrypoint') || null,
+        license: valueOfT('--license') || null, publisher: valueOfT('--publisher') || null,
+        confirm,
+      });
+      console.log(JSON.stringify(res, null, 2));
+    } else if (sub === 'verify') {
+      if (!toolId || !toolVersion) die('verify 需要 <tool_id>@<version>');
+      console.log(JSON.stringify(tools.verify({ tool_id: toolId, version: toolVersion }), null, 2));
+    } else if (sub === 'health') {
+      if (!toolId || !toolVersion) die('health 需要 <tool_id>@<version>');
+      console.log(JSON.stringify(tools.health({ tool_id: toolId, version: toolVersion }), null, 2));
+    } else if (sub === 'remove') {
+      if (!toolId || !toolVersion) die('remove 需要 <tool_id>@<version>');
+      console.log(JSON.stringify(tools.remove({ tool_id: toolId, version: toolVersion, confirm }), null, 2));
+    } else {
+      die(`未知子命令 ${sub}；用法：aec-mcp tool [list|install <id>@<ver> --source <dir> [--confirm]|verify|health|remove]`);
+    }
+  } catch (e) {
+    die(`${e?.code || 'error'}: ${e?.message || e}`);
+  } finally {
+    try { mks?.close(); } catch { /* ignore */ }
+  }
 } else {
   // Default: launch the MCP server (pass through --profile etc.).
   // 与 mcp.mjs 直跑入口一致：启动期失败（占位 URL / 端点不可达 / 缺密钥等）只给

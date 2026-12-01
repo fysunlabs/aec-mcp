@@ -269,6 +269,87 @@ const HOST_MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS idx_host_observation_bo ON host_observation(bo_id, status);
     `,
   },
+  {
+    version: 4,
+    description: 'host-mks/v4 (Phase 0.6 spike): Host Tool/Credential Registry — tool assets live host-side, credentials store secret_ref only',
+    sql: `
+      -- 本机已安装/可用的工具注册表（内容寻址字节在 ~/.config/aec/tools/，不在 DB）
+      CREATE TABLE IF NOT EXISTS host_tool(
+        tool_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        signature TEXT,
+        source TEXT NOT NULL DEFAULT 'local',
+        publisher TEXT,
+        license TEXT,
+        platform TEXT,
+        entrypoint TEXT,
+        permissions_json TEXT NOT NULL DEFAULT '{}',
+        health_json TEXT,
+        status TEXT NOT NULL DEFAULT 'installed',
+        review_status TEXT NOT NULL DEFAULT 'local',
+        installed_at TEXT NOT NULL,
+        last_health_at TEXT,
+        last_used_at TEXT,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY(tool_id, version, digest));
+      CREATE INDEX IF NOT EXISTS idx_host_tool_status ON host_tool(status, kind);
+
+      -- 工具与账号/租户的绑定（不含密钥，只存 secret_ref）
+      CREATE TABLE IF NOT EXISTS host_tool_binding(
+        binding_id TEXT PRIMARY KEY,
+        tool_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        account_id TEXT,
+        tenant_id TEXT,
+        user_id TEXT,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        secret_refs_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'active',
+        observed_at TEXT NOT NULL,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_host_tool_binding_tool ON host_tool_binding(tool_id, account_id, status);
+
+      -- 工具使用事件（效用学习用；不含正文/密钥）
+      CREATE TABLE IF NOT EXISTS host_tool_usage(
+        usage_id TEXT PRIMARY KEY,
+        tool_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        session_id TEXT,
+        task_kind TEXT,
+        account_id TEXT,
+        ok INTEGER NOT NULL,
+        latency_ms REAL,
+        error_code TEXT,
+        tokens INTEGER,
+        at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_host_tool_usage_tool ON host_tool_usage(tool_id, at);
+      CREATE INDEX IF NOT EXISTS idx_host_tool_usage_task ON host_tool_usage(task_kind, ok, at);
+
+      -- 账号凭据元数据：secret_ref 只存引用（keyring:/dpapi:/file: 命名空间），
+      -- 明文只进 OS keychain/DPAPI/Keychain/libsecret；DB/日志/回执/导出绝不出现。
+      CREATE TABLE IF NOT EXISTS host_credential(
+        credential_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        account_id TEXT,
+        tenant_id TEXT,
+        user_id TEXT,
+        slot TEXT NOT NULL,
+        secret_ref TEXT NOT NULL,
+        scopes_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'unbound',
+        observed_at TEXT NOT NULL,
+        expires_at TEXT,
+        last_used_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(provider, account_id, slot));
+      CREATE INDEX IF NOT EXISTS idx_host_credential_status ON host_credential(provider, status);
+    `,
+  },
 ];
 
 export function migrateHostMks(db) {

@@ -51,7 +51,7 @@ test('ensureCognitionBase：全新机器加载即建库（0700 目录 + schema �
   assert.ok(existsSync(dbPath), '加载期已建库（不再等首次 aec_local 调用）');
   assert.equal(base.counts.memory, 0);
   const store = new HostMksStore({ path: dbPath, env: isoEnv(dbPath) });
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3, 'schema 迁移到位');
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4, 'schema 迁移到位（v4=Phase 0.6 spike）');
   store.close();
   cleanup([dir]);
 });

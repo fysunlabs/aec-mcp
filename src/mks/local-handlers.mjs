@@ -26,7 +26,7 @@ export const LOCAL_OPS = ['describe', 'recall', 'remember', 'list', 'show', 'edi
  * @param {HostMksStore|null} store 已按形态判定的 Host MKS 实例（lite 传 null）
  * @param {object} [opts] env / rerankFn / rerankMeta（测试可注入确定性 rerank）
  */
-export function createLocalHandlers(store = null, { env = process.env, rerankFn = undefined, rerankMeta = undefined } = {}) {
+export function createLocalHandlers(store = null, { env = process.env, rerankFn = undefined, rerankMeta = undefined, scope = null } = {}) {
   // O3-14：rerank 上下文惰性构造；密钥只从 env 读、不进任何回执/日志。
   let _rr = undefined;
   const rerankCtx = () => {
@@ -36,6 +36,16 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
       : { fn: null, reason: built.code };
     return _rr;
   };
+  // Phase 0（P0-7 spike）：本地记忆作用域。AEC_MCP_LOCAL_SCOPE=1 时 recall 走
+  // recallScoped（tenant/user 过滤）、remember 写 host_scope_link；flag off →
+  // 旧行为逐字节不变（R-001）。scope 可为对象或 async provider；解析不到 → 旧行为
+  // + meta.scope_absent（多租户部署必须先修好宿主身份，不静默混租）。
+  const scopeEnabled = () => String(env.AEC_MCP_LOCAL_SCOPE ?? '0') === '1';
+  const resolveScope = async () => {
+    if (!scopeEnabled()) return null;
+    try { const s = typeof scope === 'function' ? await scope() : scope; return s && typeof s === 'object' ? s : null; }
+    catch { return null; }
+  };
   const needStore = () => {
     if (!store) throw Object.assign(new Error('Host MKS 处于 lite 形态（未建库）：本地记忆不可用。设 AEC_MCP_LOCAL_MEMORY=node 后重连。'), { code: 'host_mks_lite' });
     return store;
@@ -43,14 +53,26 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
 
   return {
     describe: {
-      description: '宿主本地 MKS 摘要（只读）。aspect=status（库/形态/计数，默认）| ontology（本地概念）| experience（本地经验元素）。任务前先看本地已沉淀了什么。',
-      inputSchema: { aspect: z.enum(['status', 'ontology', 'experience']).default('status').optional() },
+      description: '宿主本地 MKS 摘要（只读）。aspect=status（库/形态/计数，默认）| ontology（本地概念）| experience（本地经验元素）| tools（宿主工具资产）| credentials（凭据元数据，只含 secret_ref）。任务前先看本地已沉淀了什么。',
+      inputSchema: { aspect: z.enum(['status', 'ontology', 'experience', 'tools', 'credentials']).default('status').optional() },
       handler: async (args) => {
         try {
           const s = needStore();
           const aspect = args.aspect || 'status';
           if (aspect === 'ontology') return text({ aspect, concepts: s.listOntologyConcepts({ limit: 100 }) });
           if (aspect === 'experience') return text({ aspect, elements: s.listElements({ latest_only: true, limit: 100 }) });
+          // Phase 0.6（HTR/HCV spike）：工具/账号资产摘要。只列元数据；secret_ref 只是
+          // 引用（keyring:/dpapi:/file:），明文永远只在 OS keychain/宿主进程内存。
+          if (aspect === 'tools') {
+            const { HostToolStore } = await import('../tools/store.mjs');
+            const tools = new HostToolStore({ db: s.db, env });
+            return text({ aspect, tools: tools.list(), usage_recent: s.db.prepare('SELECT tool_id, ok, latency_ms, at FROM host_tool_usage ORDER BY at DESC LIMIT 20').all() });
+          }
+          if (aspect === 'credentials') {
+            const { CredentialVault } = await import('../tools/vault.mjs');
+            const vault = new CredentialVault({ db: s.db, env });
+            return text({ aspect, provider: vault.providerName, credentials: vault.list() });
+          }
           return text({ aspect, ...s.status() });
         } catch (e) { return fail(e); }
       },
@@ -66,7 +88,25 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
       handler: async (args) => {
         try {
           const s = needStore();
-          const r = s.recall({ query: args.query, kinds: args.kinds || null, opts: args.top_k ? { top_k: args.top_k } : {} });
+          const topK = args.top_k ? { top_k: args.top_k } : {};
+          // Phase 0（P0-7 spike）：AEC_MCP_LOCAL_SCOPE=1 且宿主身份可解析 → recallScoped
+          //（tenant/user 过滤 + unknown_owner 默认排除）；否则旧行为逐字节不变。
+          const sc = await resolveScope();
+          if (sc) {
+            const r = s.recallScoped({ query: args.query, tenant_id: sc.tenant_id ?? null, user_id: sc.user_id ?? null, kinds: args.kinds || null, opts: topK });
+            const out = { code: 'ok', ...r, scope: { tenant_id: sc.tenant_id ?? null, user_id_present: sc.user_id != null } };
+            if (mksRerank(env)) {
+              const ctx = rerankCtx();
+              const rr = await applyMksRerank({ searched: out, rerankFn: rerankFn ?? ctx.fn, query: args.query, topN: mksRerankTopN(env), enabled: true });
+              if (rr.rerank) {
+                delete rr.rerank.usage;
+                if (ctx.reason && rr.rerank.applied === false && !rr.rerank.reason) rr.rerank.reason = ctx.reason;
+              }
+              return text(rr);
+            }
+            return text(out);
+          }
+          const r = s.recall({ query: args.query, kinds: args.kinds || null, opts: topK });
           if (mksRerank(env)) {
             const ctx = rerankCtx();
             const fn = rerankFn ?? ctx.fn;
@@ -104,7 +144,15 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
             confidence: args.confidence ?? 0.5, status: 'candidate',
             source: { via: 'aec_local.remember' },
           });
-          return text({ code: 'remembered', memory_id: m.memory_id, status: m.status });
+          // Phase 0（P0-7 spike）：AEC_MCP_LOCAL_SCOPE=1 时写 host_scope_link ——
+          // 没有链接的记忆在 recallScoped 下是 unknown_owner（默认不注入）。
+          // flag off → 不写链接，旧行为逐字节不变。
+          let scoped = null;
+          const sc = await resolveScope();
+          if (sc) {
+            scoped = s.putScopeLink({ object_type: 'memory', object_id: m.memory_id, tenant_id: sc.tenant_id ?? null, user_id: sc.user_id ?? null });
+          }
+          return text({ code: 'remembered', memory_id: m.memory_id, status: m.status, ...(scoped ? { scope: { tenant_id: scoped.tenant_id ?? null, user_id_present: scoped.user_id != null } } : {}) });
         } catch (e) { return fail(e); }
       },
     },
