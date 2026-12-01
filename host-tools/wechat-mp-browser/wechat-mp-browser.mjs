@@ -105,7 +105,12 @@ async function gotoMp(page, url = MP_HOME, timeoutMs = 15_000) {
  *  否则只渲染页壳（header）不渲染编辑器。从当前页 URL 取 token，缺则先回首页取。 */
 async function gotoMpWithToken(page, url, timeoutMs = 15_000) {
   let tok = (safeUrl(page).match(/[?&]token=(\d+)/) || [])[1] ?? null;
-  if (!tok) { await gotoMp(page, MP_HOME, timeoutMs); tok = (safeUrl(page).match(/[?&]token=(\d+)/) || [])[1] ?? null; }
+  if (!tok) {
+    await gotoMp(page, MP_HOME, timeoutMs);
+    // token 在客户端重定向后才出现在 URL 上（新 page 从 about:blank 起步）——等它。
+    await page.waitForURL(/token=\d+/, { timeout: 15_000 }).catch(() => {});
+    tok = (safeUrl(page).match(/[?&]token=(\d+)/) || [])[1] ?? null;
+  }
   if (tok && !/[?&]token=/.test(url)) url += (url.includes('?') ? '&' : '?') + 'token=' + tok;
   await gotoMp(page, url, timeoutMs);
 }
@@ -164,6 +169,10 @@ async function fillIfPresent(page, sel, value, label) {
 export async function createDraft(page, { title, author = '', digest = '', html = '', visuals = [] }) {
   if (!title || !String(title).trim()) throw mpError('editor_not_found', 'draft 需要 title');
   await gotoMpWithToken(page, MP_HOME + 'cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&lang=zh_CN');
+  // T-H2 live 校准（2026-12-01）：编辑器水合 10s+，先等标题字段就绪（30s 上限）再注入。
+  if (!await firstLocator(page, SEL.title, { timeout: 30_000 })) {
+    throw mpError('editor_not_found', '编辑器未在 30s 内渲染（title 字段未就绪）——后台改版或网络过慢');
+  }
   const login = await checkLoginState(page);
   if (login !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人在该 CDP profile 扫码登录后重跑');
   await fillIfPresent(page, SEL.title, String(title), '标题');
