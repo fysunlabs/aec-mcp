@@ -97,11 +97,11 @@ test('lite 降级：显式 lite → host_mks_lite 且不建库；懒建库：首
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('形态自动判定（O2-01）：未显式 = 显式 node 同判；不满足降 lite', () => {
+test('形态自动判定（O2-01 + 2.3.0）：未显式 = 显式 node 同判；Node22+ 磁盘不足仍 node（警告不降级）', () => {
   const db = 'C:\\nonexistent-probe\\host-mks.sqlite';
   assert.equal(detectLocalHostMode({ env: { AEC_MCP_HOST_MKS_DB: db }, probe: () => 3 * 1024 ** 3 }),
     detectLocalHostMode({ env: { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_HOST_MKS_DB: db }, probe: () => 3 * 1024 ** 3 }));
-  assert.equal(detectLocalHostMode({ env: { AEC_MCP_HOST_MKS_DB: db }, probe: () => 0 }), 'lite');
+  assert.equal(detectLocalHostMode({ env: { AEC_MCP_HOST_MKS_DB: db }, probe: () => 0 }), 'node', '磁盘不足 → node（带警告，不降级 lite）');
 });
 
 test('两入口一致：兼容入口与统一入口对同一操作产生同构回执（单一实现防漂移）', async () => {

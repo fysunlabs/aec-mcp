@@ -204,7 +204,7 @@ export function artifactFromPath(path) {
           const bytes = readFileSync(full); const d = sha(bytes);
           out.push({ path: full, size: bytes.length, digest: d });
           pieces.push(`${relative(path, full)}:${d}`);
-        } catch { /* 单文件读失败不连累目录，内核侧如实判失败 */ }
+        } catch { /* 单文件读失败不连累目录，缺证据由内核如实判失败 */ }
       }
     }
   };

@@ -39,6 +39,20 @@ const subjectResolver = (endpoint) => (_subjectResolver ??= createSubjectResolve
 
 const readJson = p => { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; } };
 
+// 2.3.0 认知基座启动状态（stderr 一行，宿主日志可见；不影响 stdout 协议）。
+function logCognitionBaseStatus(base) {
+  if (!base) return;
+  if (base.error) {
+    warn(`[aec-mcp] 认知基座未就绪：${base.error}（db=${base.db_path}）。aec_local 将收到带根因的 host_mks_lite 降级回执。`);
+    return;
+  }
+  const c = base.counts || {};
+  const mig = base.migrated?.length
+    ? `；已合并 legacy 基座 ${base.migrated.length} 个（${base.migrated.map(m => `${m.source.split(/[\\/]/).slice(-2).join('/')}→${m.rows}行`).join('、')}）`
+    : '';
+  warn(`[aec-mcp] 认知基座就绪：mode=${base.mode} db=${base.db_path} memory=${c.memory ?? '?'} knowledge=${(c.document ?? 0) + (c.chunk ?? 0)}${mig}${base.warnings?.length ? '；注意：' + base.warnings.join('；') : ''}`);
+}
+
 // session → workspace 指针（机器级，§10.1 身份旁）：close/turn 只有 {op,session}，
 // 不带 workspace（§8.1）。进程换 cwd / 重启后用这份索引兜底找回现场目录。
 // v2 条目 = { v:2, workspace, session_dir, trial_of }；v1 是纯字符串（工作区根
@@ -804,7 +818,7 @@ export function errorReceipt(e) {
 }
 
 export function createMcpV2(kernel, { profile = 'run', endpoint = null, credentialsFile = null, env = process.env, rolesDb = null, rerankFn = undefined, rerankMeta = undefined } = {}) {
-  const server = new McpServer({ name: 'aec-mcp', version: '2.2.0' },
+  const server = new McpServer({ name: 'aec-mcp', version: '2.3.0' },
     { instructions: profile === 'author'
       ? '经验包创作。仅当用户明确要求"用 AEC 做一个经验包/技能"时调用。五阶段，内核按门推进：open（八维需求卡 + 资源需求）→ learn（本库检索，可选）→ plan（HTML 一页：三张图 + 资源表 + 判据表，必须打开给用户看并确认）→ draft（A/D 门，登记草稿）→ 试用（沙箱里跑，不是交付）→ publish（四门 + 用户明确许可）。图示一律用内核给的 HTML 文件展示，不要贴 mermaid 源码。回执第一行的阶段横幅就是当前该做什么、不许做什么。宿主本地记忆用 aec_local（op=recall 取上下文 / remember 记候选）。'
       : '经验包下发。仅当用户明确要求"使用/调用 AEC"时调用；其余情况不要调用。op=open 时把用户原话传给 intent。任务前可用 aec_local op=recall 取宿主本地记忆，任务后 op=remember 记候选记忆。' });
@@ -1018,12 +1032,16 @@ export function createMcpV2(kernel, { profile = 'run', endpoint = null, credenti
       if (_storeReady) return _store;
       _storeReady = true;
       try {
-        const { detectLocalHostMode } = await import('./mcp-local.mjs');
+        const { detectLocalHostModeDetailed } = await import('./mcp-local.mjs');
         const { HostMksStore, resolveHostMksPath } = await import('./mks/store.mjs');
-        const mode = detectLocalHostMode({ env });
-        if (mode !== 'node' && mode !== 'sovereign') return null;
-        _store = new HostMksStore({ path: resolveHostMksPath({ env }), env: { ...env, AEC_MCP_LOCAL_MEMORY: mode } });
-      } catch { _store = null; }
+        const d = detectLocalHostModeDetailed({ env });
+        server._hostMks.detect = d; // 2.3.0：降级回执带根因（db 路径/reason/warnings）
+        if (d.mode !== 'node' && d.mode !== 'sovereign') return null;
+        _store = new HostMksStore({ path: resolveHostMksPath({ env }), env: { ...env, AEC_MCP_LOCAL_MEMORY: d.mode } });
+      } catch (e) {
+        _store = null;
+        if (server._hostMks) server._hostMks.detect_error = e?.message || String(e); // 建库失败（磁盘满/损坏）也如实上报
+      }
       return _store;
     };
     const getDomain = (store) => _domain ??= createLocalHandlers(store, { env, rerankFn, rerankMeta });
@@ -1033,7 +1051,7 @@ export function createMcpV2(kernel, { profile = 'run', endpoint = null, credenti
     };
     ontologyCtx.getStore = getStore; // AEC 5.2：op=ontology 与 aec_local 共用同一 store
     server.registerTool('aec_local', {
-      description: '宿主本地记忆/知识基座（Host MKS，host-mks.sqlite）。op=describe 看已沉淀什么（任务前）| recall 按 critic 高分检索上下文（query 用用户原话）| remember 记候选记忆（任务后，只写 candidate）| list/show/edit/forget 管理 | export 导出 bundle 备份。lite 形态（未满足 Node22+/≥2GB 或显式 lite）返回 host_mks_lite 降级回执。',
+      description: '宿主本地认知基座（Host MKS，host-mks.sqlite：本地本体论/记忆/知识库/事实，同机所有入口共用同一库）。op=describe 看已沉淀什么（任务前）| recall 按 critic 高分检索上下文（query 用用户原话）| remember 记候选记忆（任务后，只写 candidate）| list/show/edit/forget 管理 | export 导出 bundle 备份。MCP 加载时已自动配置基座（建库+合并 legacy）；lite 仅在 Node<22 或显式指定时出现，降级回执带根因。',
       inputSchema: {
         op: z.enum(['describe', 'recall', 'remember', 'list', 'show', 'edit', 'forget', 'export'])
           .describe('describe=本地沉淀摘要 recall=检索 remember=记候选 list=列表 show=详情 edit=编辑候选 forget=遗忘 export=导出'),
@@ -1055,14 +1073,35 @@ export function createMcpV2(kernel, { profile = 'run', endpoint = null, credenti
       },
     }, async args => {
       const failR = (code, error) => ({ isError: true, content: [{ type: 'text', text: `[aec_local] ${code}: ${error}` }], structuredContent: { code, error } });
+      // 2.3.0：lite/建库失败回执带根因与恢复指引（不再只说"设 node 后重连"）。
+      // domain handler 内部已把异常转为 fail 结果（不抛出），故对结果做富化。
+      const enrichLite = (res) => {
+        const d = server._hostMks?.detect;
+        const buildErr = server._hostMks?.detect_error;
+        const parts = [];
+        if (d) {
+          parts.push(`db=${d.db_path}`);
+          if (d.reason) parts.push(d.reason);
+          if (buildErr) parts.push(`建库失败：${buildErr}`);
+          if (d.hint) parts.push(d.hint);
+          for (const w of d.warnings || []) parts.push(w);
+        } else if (buildErr) {
+          parts.push(`建库失败：${buildErr}`);
+        }
+        const detail = parts.length ? `本地认知基座（本体论/记忆/知识库）不可用 —— ${parts.join('；')}` : res.structuredContent?.error || 'Host MKS 处于 lite 形态';
+        return { isError: true, content: [{ type: 'text', text: `[aec_local] host_mks_lite: ${detail}` }], structuredContent: { code: 'host_mks_lite', error: detail, db_path: d?.db_path ?? null, hint: d?.hint ?? null } };
+      };
       try {
         const op = args.op || 'describe';
         const vErr = validateLocalOp(op, args);
         if (vErr) return failR(vErr.code, vErr.error);
         const store = await getStore();
         const def = getDomain(store)[op];
-        return await def.handler(args);
+        const res = await def.handler(args);
+        if (res?.isError && res.structuredContent?.code === 'host_mks_lite') return enrichLite(res);
+        return res;
       } catch (e) {
+        if (e?.code === 'host_mks_lite') return enrichLite(null);
         return failR(e?.code || 'error', e?.message || String(e));
       }
     });
@@ -1078,9 +1117,14 @@ export async function main() {
   // P2-2：`--profile local` = aec_local 宿主本地工具面，独立路径，不建远端
   // kernel、不探测端点、不提示密钥（5.0-R-098）。只访问 host-mks.sqlite。
   if (profile === 'local') {
-    const { createLocalMcp, detectLocalHostMode } = await import('./mcp-local.mjs');
+    const { createLocalMcp, detectLocalHostMode, ensureCognitionBase } = await import('./mcp-local.mjs');
     const { HostMksStore } = await import('./mks/store.mjs');
     const { resolveHostMksPath } = await import('./mks/store.mjs');
+    // 2.3.0：加载即自动配置认知基座（建目录/建库/合并 legacy），输出一行健康状态。
+    try {
+      const base = ensureCognitionBase({ env: process.env });
+      logCognitionBaseStatus(base);
+    } catch { /* 基座自检失败不阻断启动 */ }
     const mode = detectLocalHostMode({ env: process.env });
     let store = null;
     if (mode === 'node' || mode === 'sovereign') {
@@ -1111,6 +1155,12 @@ export async function main() {
 
   const rolesDb = new RolesDB(resolveRolesDbPath());
   const kernel = createRemoteKernel({ endpoint, profile, rolesDb });
+  // 2.3.0 认知基座自动配置：加载即建目录/建库/一次性合并 legacy 基座，输出健康状态。
+  // 降级启动哲学：自检失败不阻断 MCP 握手，aec_local 调用时收到带根因的 host_mks_lite。
+  try {
+    const { ensureCognitionBase } = await import('./mcp-local.mjs');
+    logCognitionBaseStatus(ensureCognitionBase({ env: process.env }));
+  } catch { /* 基座自检失败不阻断启动 */ }
   // 启动期连通性自检（P1；2.2.0 修订为降级启动）：占位域名已在 validateEndpoint
   // 拒绝（配置错误仍 fail fast）；"域名合法但暂不可达"（内核重启窗口 / VPN·tailnet
   // 断连等**暂态**故障）不再打死 server——2.1.x 的 failOnStartupError 在宿主侧

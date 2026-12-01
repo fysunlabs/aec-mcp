@@ -6,13 +6,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createLocalMcp, detectLocalHostMode } from '../src/mcp-local.mjs';
+import { createLocalMcp, detectLocalHostMode, detectLocalHostModeDetailed } from '../src/mcp-local.mjs';
 import { createMcpV2 } from '../src/mcp.mjs';
 import { HostMksStore } from '../src/mks/store.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'aec-local-'));
 const envNode = { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_NODE_ID: 'host:local-1' };
 const call = (s, name, args = {}) => s._registeredTools[name].handler(args);
+import { existsSync } from 'node:fs';
 
 test('工具面（5.2.0 O2-01 修订）：local 入口 8 工具；公共 run/author 不含顶级 local 工具名但内置 aec_local', () => {
   const local = createLocalMcp(null);
@@ -28,15 +29,24 @@ test('工具面（5.2.0 O2-01 修订）：local 入口 8 工具；公共 run/aut
   }
 });
 
-test('形态判定（O1-06 + 5.2.0 O2-01 修订）：显式优先；node 需过 Node 判定（不满足降级 lite）；未显式自动判定（=显式 node 同判）', () => {
+test('形态判定（O1-06 + 5.2.0 O2-01 + 2.3.0 认知基座统一）：显式优先；lite 仅显式或 Node<22；磁盘不足/未知不降级（只产警告）；目录不存在不再死锁 lite', () => {
   const ok = { env: {}, probe: () => 3 * 1024 ** 3 };
   assert.equal(detectLocalHostMode({ env: { AEC_MCP_LOCAL_MEMORY: 'sovereign' }, probe: ok.probe }), 'sovereign');
   assert.equal(detectLocalHostMode({ env: { AEC_MCP_LOCAL_MEMORY: 'node' }, probe: ok.probe }), 'node', '显式 node + Node22+/磁盘达标');
-  assert.equal(detectLocalHostMode({ env: { AEC_MCP_LOCAL_MEMORY: 'node' }, probe: () => 0 }), 'lite', '显式 node 但磁盘不足 → 降级 lite');
+  // 2.3.0：磁盘不足不再把基座打死 lite——降级为带警告的 node（读写可用，写满时 typed 错误）
+  assert.equal(detectLocalHostMode({ env: { AEC_MCP_LOCAL_MEMORY: 'node' }, probe: () => 0 }), 'node', '显式 node 但磁盘不足 → 仍 node（带警告）');
+  const low = detectLocalHostModeDetailed({ env: { AEC_MCP_LOCAL_MEMORY: 'node' }, probe: () => 0 });
+  assert.ok(low.warnings.length >= 1 && low.warnings[0].includes('磁盘'), '磁盘不足产生可行动警告');
   assert.equal(detectLocalHostMode({ env: { AEC_MCP_LOCAL_MEMORY: 'lite' }, probe: ok.probe }), 'lite');
+  assert.equal(detectLocalHostMode({ env: {}, nodeMajor: 20 }), 'lite', 'Node<22 → lite（node:sqlite 不可用）');
   // 5.2.0：未显式 → 自动判定，与显式 node 同判（运行时 Node22+ 则同 node，否则同 lite）
   assert.equal(detectLocalHostMode(ok), detectLocalHostMode({ env: { AEC_MCP_LOCAL_MEMORY: 'node' }, probe: ok.probe }), '未显式 = 显式 node 同判');
-  assert.equal(detectLocalHostMode({ env: {}, probe: () => 0 }), 'lite', '自动判定不满足 → lite');
+  assert.equal(detectLocalHostMode({ env: {}, probe: () => 0 }), 'node', '自动判定 Node22+ → node（磁盘不足仅警告）');
+  // 2.3.0 死锁修复：目录不存在（statfs ENOENT）回溯祖先目录取余量，不产生目录副作用
+  const deep = join(tmp(), 'no-such-parent', 'no-such-child', 'host-mks.sqlite');
+  const d2 = detectLocalHostModeDetailed({ env: { AEC_MCP_HOST_MKS_DB: deep }, probe: ok.probe });
+  assert.equal(d2.mode, 'node');
+  assert.equal(existsSync(join(tmp(), 'no-such-parent')), false, '判定零副作用：不建目录');
 });
 
 test('lite 降级：store=null 时全部工具都返回 host_mks_lite，不崩溃', async () => {

@@ -1,8 +1,9 @@
 // AEC 5.0.0 P1-05：Host MKS（aec-mcp 侧，host-mks.sqlite）。
 //
 // 边界与硬约束（ADR-AEC-5.0-host-local-memory）：
-//   - 独立库：host-mks.sqlite，绝不复用/触碰 roles.sqlite（用户侧身份库）；两者
-//     仅共享 identity 基础目录。路径解析见 resolveHostMksPath()。
+//   - 独立库：host-mks.sqlite，绝不复用/触碰 roles.sqlite（用户侧身份库）。
+//     2.3.0 起基座路径与身份目录解耦：机器规范路径（defaultHostMksDir），
+//     旧链路历史库由 ensureCognitionBase() 一次性合并迁移。
 //   - 三形态（§3.3）：lite（P0 默认）不建库——构造即 mks_lite_disabled，2.0.0 边端
 //     行为逐字节不变；node/sovereign 才开库（本文件）。
 //   - 本地不存 secrets（API key/密码/私钥不进 host_* 表）；0700 目录 + WAL。
@@ -13,11 +14,10 @@
 //     schema = aec-mcp.host-mks/v1。
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, existsSync } from 'node:fs';
-import { join, dirname, basename } from 'node:path';
-import { hostname } from 'node:os';
+import { join, dirname, basename, resolve } from 'node:path';
+import { hostname, homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
-import { defaultIdentityDir } from '../identity.mjs';
 import { localMemoryMode, federationMode, DB_SCHEMA, searchV2Enabled, mksRerank } from './flags.mjs';
 import { ftsText, ftsQuery, ftsMatchExpr, mksTokens, segmentCoverage } from './fts.mjs';
 import { applyMksRerank, mksRerankTopN } from './rerank.mjs';
@@ -34,10 +34,45 @@ const stable = v => JSON.stringify(v ?? null);
 const factRow = r => ({ ...r, value: pj(r.value_json), value_json: undefined });
 
 /** Host MKS 库路径：与 roles.sqlite 同基础目录但不同文件（节点独立，不复用）。 */
+
+/**
+ * 机器规范基座目录（2.3.0 认知基座统一）：
+ * 不读任何 env——同一台机器上无论谁（WorkBuddy mcp.json / 专家包 / 裸 CLI / 精简 env
+ * 守护进程）spawn，都解析到同一个目录，杜绝"基座错位/孤儿库"分裂（2026-11-25 事故、
+ * 2026-11-30 复盘根因②）。win32/posix 统一 `~/.config/aec`（与现网 mcp.json 的
+ * AEC_IDENTITY_DIR 及 roles/credentials 身份面同目录，身份面与记忆面不分家；
+ * win32 惯例的 %APPDATA%\aec 仅作为 legacy 候选在启动期一次性并入）。
+ */
+export function defaultHostMksDir() {
+  return join(homedir(), '.config', 'aec');
+}
+
+/**
+ * Host MKS 库路径（2.3.0 语义）：
+ *   显式参数 > AEC_MCP_HOST_MKS_DB（显式指定，测试/多基座运维用）> 机器规范路径。
+ * 注意：AEC_IDENTITY_DIR / XDG_CONFIG_HOME / %APPDATA% **不再**影响本路径——它们
+ * 只管 credentials/roles/sessions-index 等身份面。旧链路上的历史基座由
+ * ensureCognitionBase() 启动期一次性合并进规范库（见 legacyHostMksCandidates）。
+ */
 export function resolveHostMksPath({ env = process.env, explicit = null } = {}) {
   if (explicit) return explicit;
   if (env.AEC_MCP_HOST_MKS_DB) return env.AEC_MCP_HOST_MKS_DB;
-  return join(defaultIdentityDir({ env }), 'host-mks.sqlite');
+  return join(defaultHostMksDir(), 'host-mks.sqlite');
+}
+
+/**
+ * 旧推导链（2.2.x resolveHostMksPath 语义）的全部历史候选路径，按优先序去重返回。
+ * 仅用于 ensureCognitionBase() 的一次性 legacy 合并迁移；不做任何写操作。
+ * 旧链：AEC_IDENTITY_DIR > XDG_CONFIG_HOME > win32 %APPDATA% > ~/.config/aec。
+ */
+export function legacyHostMksCandidates({ env = process.env } = {}) {
+  const out = [];
+  const push = (dir) => { if (dir) out.push(join(dir, 'host-mks.sqlite')); };
+  if (env.AEC_IDENTITY_DIR) push(env.AEC_IDENTITY_DIR);
+  if (env.XDG_CONFIG_HOME) push(join(env.XDG_CONFIG_HOME, 'aec'));
+  if (process.platform === 'win32' && env.APPDATA) push(join(env.APPDATA, 'aec'));
+  push(join(env.HOME || env.USERPROFILE || homedir(), '.config', 'aec'));
+  return [...new Set(out.map((p) => resolve(p)))];
 }
 
 const j = v => JSON.stringify(v ?? null);
@@ -1069,6 +1104,72 @@ export class HostMksStore {
     this._audit({ action: 'host.purge' });
     return counts;
   }
+  // --- 认知基座统一（2.3.0）：内容计数 + legacy 库合并迁移 ------------------------
+  // 内容表清单（不含 meta/audit/federation/outbox/FTS 虚表：前者是运维产物，
+  // 后两个由 rebuildFts 重建）。顺序即插入顺序。
+  static MERGE_TABLES = [
+    'host_memory', 'host_memory_link', 'host_document', 'host_chunk', 'host_claim',
+    'host_element', 'host_package_element', 'host_business_term',
+    'host_ontology', 'host_ontology_mapping',
+    'host_scope_link', 'host_thread', 'host_episode', 'host_preference',
+    'host_memory_retrieval_event', 'host_package_guidance',
+    'host_fact', 'host_binding', 'host_delta', 'host_observation',
+  ];
+
+  /** 各内容表行数（缺表按 0 计；用于"规范库是否为空"判定）。 */
+  contentCounts() {
+    const c = (t) => { try { return this.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n; } catch { return 0; } };
+    return {
+      memory: c('host_memory'), document: c('host_document'), chunk: c('host_chunk'),
+      claim: c('host_claim'), element: c('host_element'), business_term: c('host_business_term'),
+      ontology_concept: c('host_ontology'), fact: c('host_fact'), binding: c('host_binding'),
+      delta: c('host_delta'), observation: c('host_observation'),
+    };
+  }
+
+  /**
+   * 把一个旧（legacy）host-mks.sqlite 的内容行合并进当前库（幂等可重入）：
+   * 按各表主键/UNIQUE 约束 INSERT OR IGNORE（同 id 跳过），合并后整体重建 FTS，
+   * 事务内完成（失败整体回滚），写 meta 标记与审计；源文件只读、永不删除（取证）。
+   * @returns {{ source: string, rows: number, counts: Record<string, number> }}
+   */
+  mergeLegacyFrom(sourcePath, { source_label = null } = {}) {
+    require2(sourcePath && existsSync(sourcePath), 'legacy_source_missing', `legacy 源库不存在：${sourcePath}`);
+    require2(resolve(sourcePath) !== resolve(this.path), 'legacy_source_is_self', 'legacy 源库与目标库相同，拒绝合并');
+    const src = new DatabaseSync(sourcePath, { readOnly: true });
+    let total = 0; const counts = {};
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const t of HostMksStore.MERGE_TABLES) {
+          const srcCols = src.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
+          const dstCols = this.db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
+          if (!srcCols.length || !dstCols.length) continue; // 任一侧缺表（旧 schema）跳过
+          const names = srcCols.filter((c) => dstCols.includes(c));
+          if (!names.length) continue;
+          const rows = src.prepare(`SELECT ${names.join(',')} FROM ${t}`).all();
+          const ph = names.map(() => '?').join(',');
+          let n = 0;
+          for (const r of rows) {
+            const res = this.db.prepare(`INSERT OR IGNORE INTO ${t}(${names.join(',')}) VALUES(${ph})`)
+              .run(...names.map((c) => r[c]));
+            n += Number(res.changes);
+          }
+          if (n) { counts[t] = n; total += n; }
+        }
+        this.rebuildFts();
+        const meta = this.db.prepare(
+          'INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+        );
+        meta.run('legacy_merge_at', nowIso());
+        meta.run('legacy_merge_last_source', String(source_label ?? sourcePath));
+        this.db.exec('COMMIT');
+      } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    } finally { try { src.close(); } catch { /* ignore */ } }
+    this._audit({ action: 'host.legacy_merge', target: `${source_label ?? sourcePath} rows=${total}` });
+    return { source: source_label ?? sourcePath, rows: total, counts };
+  }
+
   rebuildFts() {
     this.db.exec('DELETE FROM host_memory_fts; DELETE FROM host_chunk_fts;');
     for (const r of this.db.prepare("SELECT rowid, title, summary FROM host_memory WHERE status != 'forgotten'").all()) {
@@ -1078,5 +1179,10 @@ export class HostMksStore {
       this.db.prepare('INSERT INTO host_chunk_fts(rowid,text) VALUES(?,?)').run(r.rowid, ftsText([r.text]));
     }
   }
-  close() { this.db.close(); }
+  /** 幂等关闭：已关闭/未开库（lite 构造）重复调用安全无副作用。 */
+  close() {
+    if (!this.db || !this.db.open) return;
+    this.db.close();
+    this.db = null;
+  }
 }

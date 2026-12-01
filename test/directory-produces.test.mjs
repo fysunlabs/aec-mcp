@@ -48,8 +48,9 @@ test('artifactFromPath: 缺失路径降级 missing，不抛', t => {
 });
 
 test('两份边端 artifactFromPath 实现一致（防漂移）', t => {
-  const up = readFileSync(new URL('../src/edge/session.mjs', import.meta.url), 'utf8');
-  const inner = readFileSync('D:/AEC/aec/src/session.mjs', 'utf8');
+  const norm = s => s.replace(/\r\n/g, '\n'); // autocrlf=true 的工作区 CRLF 不参与比对
+  const up = norm(readFileSync(new URL('../src/edge/session.mjs', import.meta.url), 'utf8'));
+  const inner = norm(readFileSync('D:/AEC/aec/src/session.mjs', 'utf8'));
   const extract = src => {
     const i = src.indexOf('export function artifactFromPath(path) {');
     const j = src.indexOf('\n}\n', i) + 3;
@@ -59,8 +60,9 @@ test('两份边端 artifactFromPath 实现一致（防漂移）', t => {
 });
 
 test('两份边端 runner 模板 shaFile 目录安全实现一致（防漂移）', t => {
-  const up = readFileSync(new URL('../src/edge/runner.mjs', import.meta.url), 'utf8');
-  const inner = readFileSync('D:/AEC/aec/src/runner.mjs', 'utf8');
+  const norm = s => s.replace(/\r\n/g, '\n'); // autocrlf=true 的工作区 CRLF 不参与比对
+  const up = norm(readFileSync(new URL('../src/edge/runner.mjs', import.meta.url), 'utf8'));
+  const inner = norm(readFileSync('D:/AEC/aec/src/runner.mjs', 'utf8'));
   for (const marker of ['function shaFile(p) {', 'function produceDigest(p) {']) {
     const pick = src => {
       const i = src.indexOf(marker); const j = src.indexOf('\n}', i) + 2;

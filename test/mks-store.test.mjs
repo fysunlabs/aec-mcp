@@ -24,7 +24,7 @@ test('node 形态：独立 host-mks.sqlite 迁移到位；roles.sqlite 零触碰
   const rolesPath = resolveRolesDbPath({ env: { AEC_MCP_ROLES_DB: join(dir, 'roles.sqlite') } });
   const roles = new RolesDB(rolesPath);
   roles.listDevices(); roles.close(); // 让 roles.sqlite 先存在并有表
-  const hostPath = resolveHostMksPath({ env: { AEC_IDENTITY_DIR: dir } });
+  const hostPath = resolveHostMksPath({ env: { AEC_MCP_HOST_MKS_DB: join(dir, 'host-mks.sqlite') } });
   assert.notEqual(hostPath, rolesPath, '路径必须不同');
   const mks = new HostMksStore({ path: hostPath, env: envNode });
   try {

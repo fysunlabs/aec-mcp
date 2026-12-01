@@ -12,7 +12,7 @@ const CLI = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
 const tmp = () => mkdtempSync(join(tmpdir(), 'aec-mks-cli-'));
 const run = (args, env = {}) => spawnSync(process.execPath, [CLI, 'mks', ...args], {
   encoding: 'utf8',
-  env: { ...process.env, AEC_IDENTITY_DIR: env.dir, AEC_MCP_LOCAL_MEMORY: env.mode ?? 'node', AEC_MCP_NODE_ID: 'host:cli-test', ...env.extra },
+  env: { ...process.env, AEC_MCP_HOST_MKS_DB: join(env.dir, 'host-mks.sqlite'), AEC_MCP_LOCAL_MEMORY: env.mode ?? 'node', AEC_MCP_NODE_ID: 'host:cli-test', ...env.extra },
 });
 
 test('mks status：只读——lite 报 mode 且不建库；node 无库报 db_exists=false', () => {
