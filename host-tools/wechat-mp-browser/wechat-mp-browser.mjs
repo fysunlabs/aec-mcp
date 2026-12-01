@@ -213,8 +213,10 @@ export async function createDraft(page, { title, author = '', digest = '', html 
   const save = await firstLocator(page, SEL.save_btn);
   if (!save) throw mpError('editor_not_found', '保存按钮未找到——先人工核对 SEL');
   await save.click();
+  // T-H2 live 校准：新编辑器保存后 URL 带 appmsgid=（SPA 式），等待而非立即读。
+  await page.waitForURL(/[?&](?:id|appmsgid)=\d+/, { timeout: 15_000 }).catch(() => {});
   const url = safeUrl(page);
-  const m = url.match(/[?&]id=(\d+)/) || '';
+  const m = url.match(/[?&](?:id|appmsgid)=(\d+)/) || '';
   const draft_id = m ? (m[1] ?? null) : null;
   if (!draft_id) throw mpError('editor_not_found', `保存后未取得 draft_id（url=${url.slice(0, 120)}）`);
   return { draft_id, visuals_uploaded: uploaded, url };
@@ -233,7 +235,7 @@ export async function publish(page, { draft_id, confirm_quote }) {
     throw mpError('publish_confirm_required', '发布被拒绝：缺少确认原话（--confirm-quote）。发布必须由用户原话确认（confirmed_by=user），不得静默发布');
   }
   if (!draft_id) throw mpError('editor_not_found', 'publish 需要 draft_id');
-  await gotoMpWithToken(page, `${MP_HOME}cgi-bin/appmsg?action=edit&type=77&id=${encodeURIComponent(draft_id)}`);
+  await gotoMpWithToken(page, `${MP_HOME}cgi-bin/appmsg?action=edit&type=77&id=${encodeURIComponent(draft_id)}&appmsgid=${encodeURIComponent(draft_id)}`);
   if (await checkLoginState(page) !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人扫码登录后重跑');
   const btn = await firstLocator(page, SEL.publish_btn);
   if (!btn) throw mpError('editor_not_found', '发布按钮未找到——先人工核对 SEL');
@@ -241,6 +243,8 @@ export async function publish(page, { draft_id, confirm_quote }) {
   const ok = await firstLocator(page, SEL.confirm_ok, { timeout: 6000 });
   if (!ok) throw mpError('editor_not_found', '发布确认对话框未出现——先人工核对 SEL');
   await ok.click();
+  // T-H2 live 校准：提交后等 URL 变化（publish_id 或 appmsgid），旧正则只认 publish_id。
+  await page.waitForURL(/[?&](?:publish_id|id|appmsgid)=\w+/, { timeout: 15_000 }).catch(() => {});
   const url = safeUrl(page);
   const publish_id = (url.match(/[?&]publish_id=(\w+)/) || [])[1] ?? String(draft_id);
   return { publish_id, publish_status: 'submitted', confirmed_by: 'user', url };
