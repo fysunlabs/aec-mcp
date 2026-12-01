@@ -1179,20 +1179,24 @@ export async function main() {
     }
   }
   const server = createMcpV2(kernel, { profile, endpoint, rolesDb,
-    // Phase 0（P0-7 spike）：本地记忆作用域 provider（tenant/user 尽力解析；解析不到 → null）。
+    // Phase 0（P0-7 spike）：本地记忆作用域 provider（T-P07 权威化）——
+    // tenant 权威 = rolesDb 设备行（endpoint+role 匹配）；user 权威 = 凭据 subject。
+    // 两者皆缺 → null（handler 侧 AEC_MCP_LOCAL_SCOPE=1 时报 scope_absent，不静默混租）；
+    // source 记录每项的权威来源，供排障（不进回执正文的敏感面）。
     localScope: async () => {
       try {
         let tenant_id = null, user_id = null;
+        const source = { tenant: null, user: null };
         try {
           const dev = (rolesDb?.listDevices?.() ?? []).find(d => (d.endpoint || '') === endpoint && (d.role || '') === profile) ?? null;
-          if (dev?.tenant) tenant_id = dev.tenant;
+          if (dev?.tenant) { tenant_id = dev.tenant; source.tenant = 'rolesDb.device'; }
         } catch { /* roles 不可读时跳过 */ }
         try {
           const cred = kernel.credential?.();
           const seg = cred?.source === 'env' ? null : loadCredentials(credentialsPath())?.[cred?.profile || profile];
-          if (seg?.subject) user_id = seg.subject;
+          if (seg?.subject) { user_id = seg.subject; source.user = 'credentials.subject'; }
         } catch { /* 凭据缺失时 scope 只剩 tenant */ }
-        return tenant_id == null && user_id == null ? null : { tenant_id, user_id };
+        return tenant_id == null && user_id == null ? null : { tenant_id, user_id, source };
       } catch { return null; }
     } });
   let closing;

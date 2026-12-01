@@ -36,15 +36,19 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
       : { fn: null, reason: built.code };
     return _rr;
   };
-  // Phase 0（P0-7 spike）：本地记忆作用域。AEC_MCP_LOCAL_SCOPE=1 时 recall 走
+  // Phase 0（P0-7 spike）→ T-P07 收口：本地记忆作用域。AEC_MCP_LOCAL_SCOPE=1 时 recall 走
   // recallScoped（tenant/user 过滤）、remember 写 host_scope_link；flag off →
-  // 旧行为逐字节不变（R-001）。scope 可为对象或 async provider；解析不到 → 旧行为
-  // + meta.scope_absent（多租户部署必须先修好宿主身份，不静默混租）。
+  // 旧行为逐字节不变（R-001）。**flag on 且宿主身份解析不到 → 显式 scope_absent
+  // 错误（不再静默回退混租召回/写 unknown_owner）——多租户宿主必须先修好身份
+  //（rolesDb 设备行 tenant / 凭据 subject），或显式关闭 flag。**
   const scopeEnabled = () => String(env.AEC_MCP_LOCAL_SCOPE ?? '0') === '1';
   const resolveScope = async () => {
     if (!scopeEnabled()) return null;
-    try { const s = typeof scope === 'function' ? await scope() : scope; return s && typeof s === 'object' ? s : null; }
-    catch { return null; }
+    const s = typeof scope === 'function' ? await scope() : scope;
+    if (!s || typeof s !== 'object' || (s.tenant_id == null && s.user_id == null)) {
+      throw Object.assign(new Error('AEC_MCP_LOCAL_SCOPE=1 但宿主身份解析不到（rolesDb 设备行无 tenant、凭据无 subject）：拒绝混租。先修好宿主身份（重新激活/补凭据 subject），或显式关闭 AEC_MCP_LOCAL_SCOPE。'), { code: 'scope_absent' });
+    }
+    return s;
   };
   const needStore = () => {
     if (!store) throw Object.assign(new Error('Host MKS 处于 lite 形态（未建库）：本地记忆不可用。设 AEC_MCP_LOCAL_MEMORY=node 后重连。'), { code: 'host_mks_lite' });
@@ -138,6 +142,8 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
       handler: async (args) => {
         try {
           const s = needStore();
+          // T-P07：先解析作用域、后写入——身份缺失（scope_absent）时绝不先写后弃。
+          const sc = await resolveScope();
           const m = s.putMemory({
             kind: args.kind, summary: args.summary, title: args.title || null,
             content: args.content || {}, scope: args.scope || 'tenant',
@@ -148,7 +154,6 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
           // 没有链接的记忆在 recallScoped 下是 unknown_owner（默认不注入）。
           // flag off → 不写链接，旧行为逐字节不变。
           let scoped = null;
-          const sc = await resolveScope();
           if (sc) {
             scoped = s.putScopeLink({ object_type: 'memory', object_id: m.memory_id, tenant_id: sc.tenant_id ?? null, user_id: sc.user_id ?? null });
           }

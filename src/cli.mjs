@@ -67,6 +67,25 @@ if (cmd === 'roles') {
     mks.rebuildFts();
     console.log(JSON.stringify({ ok: true, rebuilt: ['host_memory_fts', 'host_chunk_fts'] }, null, 2));
     mks.close();
+  } else if (sub === 'memory' && args[0] === 'list' && args.includes('--legacy')) {
+    // T-P07：旧 unknown_owner 隔离区清单——迁移确认第一步（只列，不猜归属）。
+    const mks = new HostMksStore({ path: dbPath, env: process.env });
+    const objectType = valueOf(args, '--type') || 'memory';
+    const items = mks.listLegacy({ object_type: objectType, limit: Number(valueOf(args, '--limit') || 500) });
+    console.log(JSON.stringify({ ok: true, legacy: true, object_type: objectType, count: items.length,
+      items: items.map(r => ({ id: r.memory_id ?? r.term_id ?? r.preference_id ?? r.chunk_id ?? r.claim_id ?? r.element_id ?? r.episode_id ?? null, summary: r.summary ?? r.title ?? null, created_at: r.created_at ?? null })),
+      next: '确认归属：aec-mcp mks memory claim-legacy <id> --tenant <tenant> --subject <subject>（不自动推断）' }, null, 2));
+    mks.close();
+  } else if (sub === 'memory' && args[0] === 'claim-legacy' && args[1]) {
+    // T-P07：一次性迁移绑定——显式 tenant+subject 才写 host_scope_link（store.claimLegacy 拒绝自动推断）。
+    const tenantId = valueOf(args, '--tenant');
+    const subject = valueOf(args, '--subject');
+    if (!tenantId || !subject) die('claim-legacy 需要显式 --tenant <tenant> --subject <subject>（不自动推断归属）');
+    const mks = new HostMksStore({ path: dbPath, env: process.env });
+    mks.claimLegacy({ object_type: 'memory', object_id: args[1], tenant_id: tenantId, user_id: subject });
+    const link = mks.getScopeLink({ object_type: 'memory', object_id: args[1] });
+    console.log(JSON.stringify({ ok: true, claimed: args[1], tenant_id: link?.tenant_id ?? null, user_id: link?.user_id ?? null }, null, 2));
+    mks.close();
   } else if (sub === 'memory' && (args[0] === 'list' || !args[0])) {
     const mks = new HostMksStore({ path: dbPath, env: process.env });
     console.log(JSON.stringify({ items: mks.listMemories({ kind: valueOf(args, '--kind'), status: valueOf(args, '--status') }) }, null, 2));
@@ -105,7 +124,7 @@ if (cmd === 'roles') {
     console.log(JSON.stringify({ ok: true, ...res }, null, 2));
     mks.close();
   } else {
-    process.stderr.write(`用法：aec-mcp mks [status|export [--scopes=...] [--out f]|import --file f|purge --yes|rebuild|memory list|memory show <id>|memory forget <id>|memory export [--out f]|ingest <file> [--claims] [--title <t>]]\n`);
+    process.stderr.write(`用法：aec-mcp mks [status|export [--scopes=...] [--out f]|import --file f|purge --yes|rebuild|memory list [--legacy]|memory claim-legacy <id> --tenant <t> --subject <s>|memory show <id>|memory forget <id>|memory export [--out f]|ingest <file> [--claims] [--title <t>]]\n`);
     process.exitCode = 2;
   }
 
