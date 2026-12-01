@@ -101,6 +101,15 @@ async function gotoMp(page, url = MP_HOME, timeoutMs = 15_000) {
   await detectRiskControl(page);
 }
 
+/** T-H2 live 校准（2026-12-01）：后台编辑器/发布/发布记录 URL 必须带 token 参数，
+ *  否则只渲染页壳（header）不渲染编辑器。从当前页 URL 取 token，缺则先回首页取。 */
+async function gotoMpWithToken(page, url, timeoutMs = 15_000) {
+  let tok = (safeUrl(page).match(/[?&]token=(\d+)/) || [])[1] ?? null;
+  if (!tok) { await gotoMp(page, MP_HOME, timeoutMs); tok = (safeUrl(page).match(/[?&]token=(\d+)/) || [])[1] ?? null; }
+  if (tok && !/[?&]token=/.test(url)) url += (url.includes('?') ? '&' : '?') + 'token=' + tok;
+  await gotoMp(page, url, timeoutMs);
+}
+
 /** 风控信号：验证码/滑块/异地/限流页 —— 立即 typed 停。 */
 export async function detectRiskControl(page) {
   const url = safeUrl(page);
@@ -154,7 +163,7 @@ async function fillIfPresent(page, sel, value, label) {
  */
 export async function createDraft(page, { title, author = '', digest = '', html = '', visuals = [] }) {
   if (!title || !String(title).trim()) throw mpError('editor_not_found', 'draft 需要 title');
-  await gotoMp(page, MP_HOME + 'cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&lang=zh_CN');
+  await gotoMpWithToken(page, MP_HOME + 'cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&lang=zh_CN');
   const login = await checkLoginState(page);
   if (login !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人在该 CDP profile 扫码登录后重跑');
   await fillIfPresent(page, SEL.title, String(title), '标题');
@@ -196,7 +205,7 @@ export async function publish(page, { draft_id, confirm_quote }) {
     throw mpError('publish_confirm_required', '发布被拒绝：缺少确认原话（--confirm-quote）。发布必须由用户原话确认（confirmed_by=user），不得静默发布');
   }
   if (!draft_id) throw mpError('editor_not_found', 'publish 需要 draft_id');
-  await gotoMp(page, `${MP_HOME}cgi-bin/appmsg?action=edit&type=77&id=${encodeURIComponent(draft_id)}`);
+  await gotoMpWithToken(page, `${MP_HOME}cgi-bin/appmsg?action=edit&type=77&id=${encodeURIComponent(draft_id)}`);
   if (await checkLoginState(page) !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人扫码登录后重跑');
   const btn = await firstLocator(page, SEL.publish_btn);
   if (!btn) throw mpError('editor_not_found', '发布按钮未找到——先人工核对 SEL');
@@ -211,7 +220,7 @@ export async function publish(page, { draft_id, confirm_quote }) {
 
 /** 回读：发布记录页校验标题/链接/时间 + 截图存证；找不到 → publish_readback_mismatch。 */
 export async function readback(page, { publish_id, title, evidence_dir = null }) {
-  await gotoMp(page, MP_HOME + 'cgi-bin/appmsgpublish?action=list');
+  await gotoMpWithToken(page, MP_HOME + 'cgi-bin/appmsgpublish?action=list');
   if (await checkLoginState(page) !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人扫码登录后重跑');
   const rows = page.locator(SEL.publish_list_row);
   const n = await count(page, SEL.publish_list_row);
