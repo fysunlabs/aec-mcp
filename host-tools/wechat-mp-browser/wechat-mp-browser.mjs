@@ -201,10 +201,14 @@ export async function createDraft(page, { title, author = '', digest = '', html 
   }
   let uploaded = 0;
   for (const img of (Array.isArray(visuals) ? visuals : [])) {
-    const input = await firstLocator(page, SEL.upload_input, { timeout: 5000 });
-    if (!input) throw mpError('upload_failed', `图片上传入口未找到（${img}）；禁止外链，需经素材库本地上传`);
-    await input.setInputFiles([img]);
+    // T-H2 live 校准：file input 常驻隐藏（display:none），visible 等待必失败——按 attached 找。
+    const loc = page.locator(SEL.upload_input).first();
+    try { await loc.waitFor({ state: 'attached', timeout: 8000 }); } catch {
+      throw mpError('upload_failed', `图片上传入口未找到（${img}）；禁止外链，需经素材库本地上传`);
+    }
+    await loc.setInputFiles([img]);
     uploaded++;
+    await page.waitForTimeout(4000);
   }
   const save = await firstLocator(page, SEL.save_btn);
   if (!save) throw mpError('editor_not_found', '保存按钮未找到——先人工核对 SEL');
