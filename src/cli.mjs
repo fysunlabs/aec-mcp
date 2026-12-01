@@ -96,6 +96,13 @@ if (cmd === 'roles') {
     if (!item) die(`memory 不存在：${args[1]}`, 1);
     console.log(JSON.stringify({ item }, null, 2));
     mks.close();
+  } else if (sub === 'memory' && args[0] === 'verify' && args[1]) {
+    // Phase1-01（Portal 合规写通道）：宿主记忆审核——唯一实现点 HostMksStore.verifyMemory
+    //（reviewed_by 审计）。Portal 进程只 spawn 本命令，不直接写 host-mks.sqlite。
+    const mks = new HostMksStore({ path: dbPath, env: process.env });
+    const byIdx = args.indexOf('--by');
+    console.log(JSON.stringify({ ok: true, verified: mks.verifyMemory({ memory_id: args[1], reviewed_by: byIdx >= 0 ? args[byIdx + 1] : 'cli' }) }, null, 2));
+    mks.close();
   } else if (sub === 'memory' && args[0] === 'forget' && args[1]) {
     const mks = new HostMksStore({ path: dbPath, env: process.env });
     console.log(JSON.stringify({ ok: true, forgotten: mks.forgetMemory({ memory_id: args[1] }) }, null, 2));
