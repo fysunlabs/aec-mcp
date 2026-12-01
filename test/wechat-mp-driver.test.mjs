@@ -134,7 +134,7 @@ test('Phase1-02 publish：无确认原话 → publish_confirm_required（不变�
 });
 
 test('Phase1-02 publish 三站全链：toggle ON→OFF、对话框1/2、QR 回执 msgid、自动 readback', async () => {
-  const switchEl = { getAttribute: () => null, checked: true, className: 'weui-desktop-switch on' };
+  const switchEl = { checked: true };
   const responses = [{ base_resp: { ret: 0, err_msg: 'ok' }, msgid: 2247483659 }];
   let page;
   const fire = () => { for (const j of responses) page.fireResponse(j); };
@@ -142,7 +142,8 @@ test('Phase1-02 publish 三站全链：toggle ON→OFF、对话框1/2、QR 回�
     locators: {
       [SEL.mass_send]: makeLocator([{ onClick: () => {} }]),
       [SEL.dialog1_ok]: makeLocator([{ onClick: () => {} }]),
-      [SEL.notify_switch[0]]: makeLocator([{ el: switchEl, onClick: () => { switchEl.checked = false; } }]),
+      [SEL.notify_switch_input]: makeLocator([{ el: switchEl }]),
+      [SEL.notify_switch_label]: makeLocator([{ onClick: () => { switchEl.checked = false; } }]),
       [SEL.dialog2_ok]: makeLocator([{ onClick: () => {} }]),
       [SEL.qr_img]: makeLocator([{ el: {}, onCount: fire }]),
       [SEL.publish_list_row]: makeLocator([
@@ -188,10 +189,9 @@ test('Phase1-02 publish --allow-notify-unknown：明确授权才放行（如实�
 });
 
 test('Phase1-02 publish QR 挂起：出码无回执 → qr_scan_timeout；回执 ret≠0 → masssend_rejected', async () => {
-  const offSwitch = { getAttribute: () => null, checked: false, className: '' };
-  let pageQr;
+  const offSwitch = { checked: false };
   const fireNone = () => {};
-  const qrOnly = fakePage({ locators: { [SEL.mass_send]: makeLocator([{}]), [SEL.dialog1_ok]: makeLocator([{}]), [SEL.notify_switch[0]]: makeLocator([{ el: offSwitch }]), [SEL.dialog2_ok]: makeLocator([{}]), [SEL.qr_img]: makeLocator([{ el: {}, onCount: fireNone }]) } });
+  const qrOnly = fakePage({ locators: { [SEL.mass_send]: makeLocator([{}]), [SEL.dialog1_ok]: makeLocator([{}]), [SEL.notify_switch_input]: makeLocator([{ el: offSwitch }]), [SEL.notify_switch_label]: makeLocator([{}]), [SEL.dialog2_ok]: makeLocator([{}]), [SEL.qr_img]: makeLocator([{ el: {}, onCount: fireNone }]) } });
   await assert.rejects(
     () => publish(qrOnly, { draft_id: '7', confirm_quote: '发', qr_timeout_ms: 400 }),
     e => e.code === 'qr_scan_timeout');
@@ -200,7 +200,7 @@ test('Phase1-02 publish QR 挂起：出码无回执 → qr_scan_timeout；回执
   let pageRj;
   const fireRj = () => { for (const j of responses) pageRj.fireResponse(j); };
   const rejected = fakePage({
-    locators: { [SEL.mass_send]: makeLocator([{}]), [SEL.dialog1_ok]: makeLocator([{}]), [SEL.notify_switch[0]]: makeLocator([{ el: offSwitch }]), [SEL.dialog2_ok]: makeLocator([{}]), [SEL.qr_img]: makeLocator([{ el: {}, onCount: fireRj }]) },
+    locators: { [SEL.mass_send]: makeLocator([{}]), [SEL.dialog1_ok]: makeLocator([{}]), [SEL.notify_switch_input]: makeLocator([{ el: offSwitch }]), [SEL.notify_switch_label]: makeLocator([{}]), [SEL.dialog2_ok]: makeLocator([{}]), [SEL.qr_img]: makeLocator([{ el: {}, onCount: fireRj }]) },
   });
   pageRj = rejected;
   await assert.rejects(

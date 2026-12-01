@@ -50,23 +50,19 @@ export const SEL = {
   //（旧 action=list 已 404，.font_keep/.js_appmsg_item 在新后台不存在）。
   publish_list_row: '.weui-desktop-block',
   // Phase 1（Phase1-02，T-H2 §发表三步/封面配方 编码）：发表链逐站选择器。
-  // 对话框 1「发表（群发通知…）」主按钮 = 发表；对话框 2「已开启群发通知…」主按钮 = 继续发表。
+  // 真机校准（2026-12-01 probe）：对话框容器是 .weui-desktop-dialog__wrp（双下划线，
+  // 旧 SEL 单下划线从未真机命中）；主按钮都在 .weui-desktop-dialog__ft。
+  // 对话框1「发表（群发通知…）」主按钮 = 发表；对话框2「已开启群发通知…」主按钮 = 继续发表。
   mass_send: 'button.mass_send',
-  dialog1_ok: '.weui-desktop-dialog_wrp:visible .weui-desktop-btn_primary:has-text("发表")',
-  dialog2_ok: '.weui-desktop-dialog_wrp:visible .weui-desktop-btn_primary:has-text("继续发表")',
-  // 群发通知 toggle（用户偏好 OFF）：候选面按特异性排序——对话框内 > 编辑器侧栏 > 全文档。
-  // T-H2 两轮 DOM 探查均未定位（无 .weui-desktop-switch/[role=switch]/checkbox 痕迹），
-  // 候选表是 live gate 校准点；全部落空 → typed notification_toggle_not_found。
-  notify_switch: [
-    '.weui-desktop-dialog_wrp:visible .weui-desktop-switch__input',
-    '.weui-desktop-dialog_wrp:visible .weui-desktop-switch',
-    '.weui-desktop-dialog_wrp:visible [role="switch"]',
-    '.weui-desktop-dialog_wrp:visible input[type="checkbox"]',
-    '.weui-desktop-dialog_wrp:visible .js_notify_switch',
-    '.tool_area .weui-desktop-switch__input, .tool_area [role="switch"]',
-    '.weui-desktop-switch__input',
-    '[role="switch"]',
-  ],
+  dialog_visible: '.weui-desktop-dialog__wrp:visible',
+  dialog1_ok: '.weui-desktop-dialog__wrp:visible .weui-desktop-dialog__ft .weui-desktop-btn_primary:has-text("发表")',
+  dialog2_ok: '.weui-desktop-dialog__wrp:visible .weui-desktop-dialog__ft .weui-desktop-btn_primary:has-text("继续发表")',
+  // 群发通知 toggle（用户偏好 OFF）：真机校准——对话框1 内控制组 .mass_send__notify
+  //（label 文案「群发通知」在 weui-desktop-form__label，与开关是兄弟节点，文本锚定不可靠；
+  // 控制组类名是唯一稳定锚点）。点 label（input display:none，点 input 不可点），
+  // 状态读 .weui-desktop-switch__input.checked。找不到 → typed notification_toggle_not_found。
+  notify_switch_label: '.weui-desktop-dialog__wrp:visible .mass_send__notify .weui-desktop-switch',
+  notify_switch_input: '.weui-desktop-dialog__wrp:visible .mass_send__notify .weui-desktop-switch__input',
   // 微信验证扫码框：T-H2 live 校准——容器是旧式 .dialog_wrp.ui-draggable（不在
   // .weui-desktop-dialog__wrp），全文档 img[src*=qrcode] 扫描首轮即捕获。
   qr_img: '.dialog_wrp.ui-draggable img[src*="qrcode"], .qrcode_scan img[src*="qrcode"], img.qrcode.js_qrcode, img[src*="safeqrcode"]',
@@ -354,34 +350,26 @@ async function checkLoginState(page) {
   return 'valid';
 }
 
-/** 群发通知 toggle 状态读取：aria-checked / checked / class 含 on|checked。 */
-async function switchState(loc) {
-  return await loc.evaluate(el => {
-    if (el.getAttribute('aria-checked') != null) return el.getAttribute('aria-checked') === 'true';
-    if (typeof el.checked === 'boolean') return el.checked;
-    return /\b(on|checked|weui-desktop-switch_on)\b/.test(el.className || '');
-  }).catch(() => null);
-}
-
 /**
- * 群发通知 toggle：候选面逐个探测 → 命中且 ON → 点击 OFF → 复核。
- * 全部落空 → { state:'unknown' }（调用方决定 typed 与是否放行）。
+ * 群发通知 toggle（真机校准 2026-12-01）：对话框1 控制组 .mass_send__notify 内的
+ * weui-desktop-switch——点 label（input display:none），状态读 __input.checked。
+ * 命中且 ON → 点击 OFF → 复核；控制组不存在 → { state:'unknown' }（调用方 typed）。
  */
 export async function driveNotifyOff(page) {
-  const dialog = '.weui-desktop-dialog_wrp:visible';
-  for (const sel of SEL.notify_switch) {
-    const loc = await firstLocator(page, sel, { timeout: 1200 });
-    if (!loc) continue;
-    const before = await switchState(loc);
-    if (before == null) continue;
-    if (before === false) return { state: 'already_off', sel, before, after: false };
-    await loc.click();
-    await page.waitForTimeout(400);
-    const after = await switchState(loc);
-    if (after === false) return { state: 'off', sel, before: true, after: false };
-    return { state: 'undriven', sel, before, after };
+  const inputLoc = page.locator(SEL.notify_switch_input).first();
+  let before = null;
+  try { await inputLoc.waitFor({ state: 'visible', timeout: 3000 }); } catch { /* 不存在即 unknown */ }
+  if (await inputLoc.count() > 0) {
+    before = await inputLoc.evaluate(el => el.checked).catch(() => null);
   }
-  return { state: 'unknown', dialog_probed: dialog };
+  if (before == null) return { state: 'unknown', sel: SEL.notify_switch_label };
+  if (before === false) return { state: 'already_off', sel: SEL.notify_switch_label, before: false, after: false };
+  const labelLoc = page.locator(SEL.notify_switch_label).first();
+  await labelLoc.click();
+  await page.waitForTimeout(500);
+  const after = await inputLoc.evaluate(el => el.checked).catch(() => null);
+  if (after === false) return { state: 'off', sel: SEL.notify_switch_label, before: true, after: false };
+  return { state: 'undriven', sel: SEL.notify_switch_label, before, after };
 }
 
 /**
