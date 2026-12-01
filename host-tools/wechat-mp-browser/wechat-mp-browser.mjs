@@ -46,7 +46,9 @@ export const SEL = {
   publish_btn: 'button.mass_send, .tool_area .js_publish, button:has-text("发表")',
   confirm_dialog: '.weui-desktop-dialog_wrp:visible',
   confirm_ok: '.weui-desktop-dialog_wrp:visible .weui-desktop-btn_primary',
-  publish_list_row: '.weui-desktop-panel__bd .font_keep, .js_appmsg_item',
+  // T-H2 live 校准（2026-12-01）：发表记录页 = appmsgpublish?sub=list，行 = .weui-desktop-block
+  //（旧 action=list 已 404，.font_keep/.js_appmsg_item 在新后台不存在）。
+  publish_list_row: '.weui-desktop-block',
 };
 
 // —— typed 错误（与 aec-browser 驱动词表一致；此处只抛域类） ——
@@ -252,17 +254,19 @@ export async function publish(page, { draft_id, confirm_quote }) {
 
 /** 回读：发布记录页校验标题/链接/时间 + 截图存证；找不到 → publish_readback_mismatch。 */
 export async function readback(page, { publish_id, title, evidence_dir = null }) {
-  await gotoMpWithToken(page, MP_HOME + 'cgi-bin/appmsgpublish?action=list');
+  await gotoMpWithToken(page, MP_HOME + 'cgi-bin/appmsgpublish?sub=list&begin=0&count=10');
   if (await checkLoginState(page) !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人扫码登录后重跑');
   const rows = page.locator(SEL.publish_list_row);
   const n = await count(page, SEL.publish_list_row);
   let hit = null;
   for (let i = 0; i < n; i++) {
     const row = rows.nth(i);
-    const text = (await row.innerText().catch(() => '')).trim();
-    if (title && text.includes(String(title))) {
+    // NBSP 归一化：发表记录页标题含 \u00a0，原始 innerText 的 includes 会失配（2026-12-01 真机）。
+    const text = (await row.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    if (title && text.includes(String(title).replace(/\s+/g, ' '))) {
       const link = await row.locator('a').first().getAttribute('href').catch(() => null);
-      hit = { title, row_text: text.slice(0, 200), link, publish_id: publish_id ?? null };
+      const status = (text.match(/审核中|已发表|发表成功|发送成功|审核失败|已撤回/) || [])[0] ?? null;
+      hit = { title, row_text: text.slice(0, 200), status, link, publish_id: publish_id ?? null };
       break;
     }
   }
