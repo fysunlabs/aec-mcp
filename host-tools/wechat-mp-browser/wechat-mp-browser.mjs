@@ -28,7 +28,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const WECHAT_MP_TOOL_VERSION = '1.0.0';
+export const WECHAT_MP_TOOL_VERSION = '1.1.0';
 const MP_HOME = 'https://mp.weixin.qq.com/';
 
 // —— 选择器集中一处（live gate 校准点；全部 mp.weixin.qq.com 后台） ——
@@ -49,6 +49,30 @@ export const SEL = {
   // T-H2 live 校准（2026-12-01）：发表记录页 = appmsgpublish?sub=list，行 = .weui-desktop-block
   //（旧 action=list 已 404，.font_keep/.js_appmsg_item 在新后台不存在）。
   publish_list_row: '.weui-desktop-block',
+  // Phase 1（Phase1-02，T-H2 §发表三步/封面配方 编码）：发表链逐站选择器。
+  // 对话框 1「发表（群发通知…）」主按钮 = 发表；对话框 2「已开启群发通知…」主按钮 = 继续发表。
+  mass_send: 'button.mass_send',
+  dialog1_ok: '.weui-desktop-dialog_wrp:visible .weui-desktop-btn_primary:has-text("发表")',
+  dialog2_ok: '.weui-desktop-dialog_wrp:visible .weui-desktop-btn_primary:has-text("继续发表")',
+  // 群发通知 toggle（用户偏好 OFF）：候选面按特异性排序——对话框内 > 编辑器侧栏 > 全文档。
+  // T-H2 两轮 DOM 探查均未定位（无 .weui-desktop-switch/[role=switch]/checkbox 痕迹），
+  // 候选表是 live gate 校准点；全部落空 → typed notification_toggle_not_found。
+  notify_switch: [
+    '.weui-desktop-dialog_wrp:visible .weui-desktop-switch__input',
+    '.weui-desktop-dialog_wrp:visible .weui-desktop-switch',
+    '.weui-desktop-dialog_wrp:visible [role="switch"]',
+    '.weui-desktop-dialog_wrp:visible input[type="checkbox"]',
+    '.weui-desktop-dialog_wrp:visible .js_notify_switch',
+    '.tool_area .weui-desktop-switch__input, .tool_area [role="switch"]',
+    '.weui-desktop-switch__input',
+    '[role="switch"]',
+  ],
+  // 微信验证扫码框：T-H2 live 校准——容器是旧式 .dialog_wrp.ui-draggable（不在
+  // .weui-desktop-dialog__wrp），全文档 img[src*=qrcode] 扫描首轮即捕获。
+  qr_img: '.dialog_wrp.ui-draggable img[src*="qrcode"], .qrcode_scan img[src*="qrcode"], img.qrcode.js_qrcode, img[src*="safeqrcode"]',
+  // 封面（T-H2 §封面配方，真机已验证有效）：正文选图触发 → Vue 组件链 → coverDialog 确认。
+  cover_from_content: '.js_selectCoverFromContent',
+  cover_confirm_btn: '.weui-desktop-dialog_wrp:visible .weui-desktop-btn_primary:has-text("确认"), .cover_dialog_area .js_ok, .dialog_wrp button:has-text("确认")',
 };
 
 // —— typed 错误（与 aec-browser 驱动词表一致；此处只抛域类） ——
@@ -168,18 +192,107 @@ async function fillIfPresent(page, sel, value, label) {
 }
 
 /**
- * 建草稿：新建图文 → 标题/作者/摘要/正文注入 → 本地图上传 → 保存。
- * @returns {{ draft_id: string, visuals_uploaded: number, url: string }}
+ * 封面（T-H2 §封面配方，真机已验证有效，Phase1-02 编码进 adapter）：
+ * ① `jQuery('.js_selectCoverFromContent').first().trigger('click')`；
+ * ② 遍历 `#vue_app`.__vue__ 组件树：mp-image-content.selectImg(0) →
+ *    mp-image-dialog.stepChange(2) → initCropperInfo() → ok()；
+ * ③ 根 coverDialog（mp-cover-dialog）打开，其「确认」= sure()（仅 $emit）——
+ *    点真实「确认」按钮，按钮缺失时回退根组件 sure()；
+ * ④ 保存草稿后 `appmsg?action=list_ex` 复核 has_cover（verifyHasCover）。
+ * 任一步骤 DOM 缺失 → cover:'skipped' + reason（如实，不伪造；require_cover 时 fail-closed）。
  */
-export async function createDraft(page, { title, author = '', digest = '', html = '', visuals = [] }) {
+export async function setCoverFromContent(page) {
+  const trigger = await firstLocator(page, SEL.cover_from_content, { timeout: 6000 });
+  if (!trigger) return { cover: 'skipped', reason: 'cover_trigger_not_found' };
+  await trigger.evaluate(el => {
+    const jq = window.jQuery || window.$;
+    if (!jq) throw new Error('jQuery missing');
+    jq(el).trigger('click');
+  });
+  await page.waitForTimeout(1200);
+  const walked = await page.evaluate(() => {
+    const root = document.querySelector('#vue_app') && document.querySelector('#vue_app').__vue__;
+    if (!root) return { ok: false, reason: 'vue_app_missing' };
+    const find = name => {
+      const stack = [root];
+      while (stack.length) {
+        const v = stack.shift();
+        if (v && v.$options && v.$options.name === name) return v;
+        if (v && v.$children && v.$children.length) stack.push(...v.$children);
+      }
+      return null;
+    };
+    const img = find('mp-image-content');
+    if (!img) return { ok: false, reason: 'mp-image-content-missing' };
+    img.selectImg(0);
+    const dlg = find('mp-image-dialog');
+    if (!dlg) return { ok: false, reason: 'mp-image-dialog-missing' };
+    dlg.stepChange(2);
+    if (typeof dlg.initCropperInfo === 'function') dlg.initCropperInfo();
+    if (typeof dlg.ok === 'function') dlg.ok();
+    return { ok: true };
+  });
+  if (!walked.ok) return { cover: 'skipped', reason: walked.reason };
+  await page.waitForTimeout(1200);
+  const okBtn = await firstLocator(page, SEL.cover_confirm_btn, { timeout: 8000 });
+  if (okBtn) {
+    await okBtn.click();
+  } else {
+    // 「确认」按钮没渲染时的回退：sure() 只 $emit，需根 coverDialog 直接 sure()。
+    const sured = await page.evaluate(() => {
+      const root = document.querySelector('#vue_app') && document.querySelector('#vue_app').__vue__;
+      if (!root) return false;
+      const find = name => {
+        const stack = [root];
+        while (stack.length) {
+          const v = stack.shift();
+          if (v && v.$options && v.$options.name === name) return v;
+          if (v && v.$children && v.$children.length) stack.push(...v.$children);
+        }
+        return null;
+      };
+      const cover = find('mp-cover-dialog');
+      if (cover && typeof cover.sure === 'function') { cover.sure(); return true; }
+      return false;
+    });
+    if (!sured) return { cover: 'skipped', reason: 'cover_confirm_missing' };
+  }
+  return { cover: 'set', reason: null };
+}
+
+/** has_cover 复核（保存草稿后走 appmsg?action=list_ex）。JSON 端点为 best-effort——
+ *  live gate 校准点；解析失败 → has_cover:'unknown'（不伪造，require-cover 时 fail-closed）。 */
+export async function verifyHasCover(page, draft_id) {
+  try {
+    return await page.evaluate(async id => {
+      const token = (window.location.search.match(/[?&]token=(\d+)/) || [])[1] ?? '';
+      const res = await fetch(`/cgi-bin/appmsg?action=list_ex&type=77&lang=zh_CN&begin=0&count=10&token=${token}&f=json&ajax=1`, { credentials: 'include' });
+      const j = await res.json();
+      const list = j.app_msg_list || j.appmsg_info || [];
+      const item = list.find(x => String(x.appmsgid ?? x.app_id ?? '') === String(id));
+      if (!item) return { has_cover: 'unknown', detail: 'draft_not_in_list' };
+      return { has_cover: Boolean(item.cover_url || item.has_cover), cover: item.cover_url ?? null };
+    }, draft_id);
+  } catch (e) {
+    return { has_cover: 'unknown', detail: String(e?.message || e).slice(0, 120) };
+  }
+}
+
+/**
+ * 建草稿：新建图文 → 标题/作者/摘要/正文注入 → 本地图上传 → 封面（Vue 链）→ 保存。
+ * @returns {{ draft_id: string, visuals_uploaded: number, url: string, cover: object }}
+ */
+export async function createDraft(page, { title, author = '', digest = '', html = '', visuals = [], require_cover = false }) {
   if (!title || !String(title).trim()) throw mpError('editor_not_found', 'draft 需要 title');
   await gotoMpWithToken(page, MP_HOME + 'cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&lang=zh_CN');
+  // 登录态先行（Phase1-02 调序）：未登录时编辑器根本不会渲染——先 typed login_required，
+  // 不让调用方等 30s 渲染超时。
+  const login = await checkLoginState(page);
+  if (login !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人在该 CDP profile 扫码登录后重跑');
   // T-H2 live 校准（2026-12-01）：编辑器水合 10s+，先等标题字段就绪（30s 上限）再注入。
   if (!await firstLocator(page, SEL.title, { timeout: 30_000 })) {
     throw mpError('editor_not_found', '编辑器未在 30s 内渲染（title 字段未就绪）——后台改版或网络过慢');
   }
-  const login = await checkLoginState(page);
-  if (login !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人在该 CDP profile 扫码登录后重跑');
   await fillIfPresent(page, SEL.title, String(title), '标题');
   if (author) await fillIfPresent(page, SEL.author, String(author), '作者');
   if (digest) await fillIfPresent(page, SEL.digest, String(digest), '摘要');
@@ -212,6 +325,14 @@ export async function createDraft(page, { title, author = '', digest = '', html 
     uploaded++;
     await page.waitForTimeout(4000);
   }
+  // Phase1-02：封面——有配图才走 Vue 链；失败 fail-closed（1.1.0 包要求 has_cover）。
+  let coverInfo = { cover: 'none', reason: 'no_visuals' };
+  if (uploaded > 0) {
+    coverInfo = await setCoverFromContent(page);
+    if (coverInfo.cover !== 'set' && require_cover) {
+      throw mpError('cover_not_set', `封面未设置：${coverInfo.reason}——require_cover 下不保存草稿（1.1.0 包要求 has_cover）`, coverInfo);
+    }
+  }
   const save = await firstLocator(page, SEL.save_btn);
   if (!save) throw mpError('editor_not_found', '保存按钮未找到——先人工核对 SEL');
   await save.click();
@@ -221,7 +342,9 @@ export async function createDraft(page, { title, author = '', digest = '', html 
   const m = url.match(/[?&](?:id|appmsgid)=(\d+)/) || '';
   const draft_id = m ? (m[1] ?? null) : null;
   if (!draft_id) throw mpError('editor_not_found', `保存后未取得 draft_id（url=${url.slice(0, 120)}）`);
-  return { draft_id, visuals_uploaded: uploaded, url };
+  // Phase1-02：has_cover 复核（保存后 list_ex；unknown 不硬失败，回执如实带出）。
+  const coverCheck = uploaded > 0 ? await verifyHasCover(page, draft_id) : { has_cover: 'none' };
+  return { draft_id, visuals_uploaded: uploaded, url, cover: { ...coverInfo, ...coverCheck } };
 }
 
 async function checkLoginState(page) {
@@ -231,25 +354,134 @@ async function checkLoginState(page) {
   return 'valid';
 }
 
-/** 发布：确认门（confirm_quote 非空）→ 提交 → 返回 publish_id。 */
-export async function publish(page, { draft_id, confirm_quote }) {
+/** 群发通知 toggle 状态读取：aria-checked / checked / class 含 on|checked。 */
+async function switchState(loc) {
+  return await loc.evaluate(el => {
+    if (el.getAttribute('aria-checked') != null) return el.getAttribute('aria-checked') === 'true';
+    if (typeof el.checked === 'boolean') return el.checked;
+    return /\b(on|checked|weui-desktop-switch_on)\b/.test(el.className || '');
+  }).catch(() => null);
+}
+
+/**
+ * 群发通知 toggle：候选面逐个探测 → 命中且 ON → 点击 OFF → 复核。
+ * 全部落空 → { state:'unknown' }（调用方决定 typed 与是否放行）。
+ */
+export async function driveNotifyOff(page) {
+  const dialog = '.weui-desktop-dialog_wrp:visible';
+  for (const sel of SEL.notify_switch) {
+    const loc = await firstLocator(page, sel, { timeout: 1200 });
+    if (!loc) continue;
+    const before = await switchState(loc);
+    if (before == null) continue;
+    if (before === false) return { state: 'already_off', sel, before, after: false };
+    await loc.click();
+    await page.waitForTimeout(400);
+    const after = await switchState(loc);
+    if (after === false) return { state: 'off', sel, before: true, after: false };
+    return { state: 'undriven', sel, before, after };
+  }
+  return { state: 'unknown', dialog_probed: dialog };
+}
+
+/**
+ * 发布（Phase1-02 编码 T-H2 真机链）：确认门 → mass_send → 对话框1「发表」（先驱动
+ * 群发通知 toggle OFF，用户偏好）→ 对话框2「继续发表」→ 微信验证 QR 全文档扫描 +
+ * 挂起等扫码（超时 typed qr_scan_timeout）→ masssend 回执（msgid）→ 自动 readback。
+ *
+ * 通知纪律（Phase 1.5 口径）：toggle 找不到/驱动不了 → typed notification_toggle_not_found /
+ * notification_toggle_undriven，且【不放行 masssend】——用户偏好 OFF 且无法确认时只允许
+ * 保存草稿；--allow-notify-unknown（用户明确授权）才继续并如实记录 notify_state。
+ *
+ * @returns {{ publish_id, msgid, notify_state, notify_sel, qr_wait_ms, readback }}
+ */
+export async function publish(page, { draft_id, confirm_quote, allow_notify_unknown = false, qr_timeout_ms = 300_000, title = null, evidence_dir = null }) {
   if (!confirm_quote || !String(confirm_quote).trim()) {
     throw mpError('publish_confirm_required', '发布被拒绝：缺少确认原话（--confirm-quote）。发布必须由用户原话确认（confirmed_by=user），不得静默发布');
   }
   if (!draft_id) throw mpError('editor_not_found', 'publish 需要 draft_id');
   await gotoMpWithToken(page, `${MP_HOME}cgi-bin/appmsg?action=edit&type=77&id=${encodeURIComponent(draft_id)}&appmsgid=${encodeURIComponent(draft_id)}`);
   if (await checkLoginState(page) !== 'valid') throw mpError('login_required', '公众号后台未登录：请使用者本人扫码登录后重跑');
-  const btn = await firstLocator(page, SEL.publish_btn);
-  if (!btn) throw mpError('editor_not_found', '发布按钮未找到——先人工核对 SEL');
-  await btn.click();
-  const ok = await firstLocator(page, SEL.confirm_ok, { timeout: 6000 });
-  if (!ok) throw mpError('editor_not_found', '发布确认对话框未出现——先人工核对 SEL');
-  await ok.click();
-  // T-H2 live 校准：提交后等 URL 变化（publish_id 或 appmsgid），旧正则只认 publish_id。
+
+  // 站1：mass_send（T-H2 live 校准：button.mass_send）
+  const send = await firstLocator(page, SEL.mass_send);
+  if (!send) throw mpError('publish_station_missing', `发表站1失败：${SEL.mass_send} 未找到——后台 DOM 可能已改版，先人工核对 SEL`);
+  // masssend XHR 回执监听（T-H2：POST /cgi-bin/masssend?t=ajax-response → {base_resp:{ret,err_msg},msgid}）
+  let masssend = null;
+  let notifyResult = { state: 'not_probed' };
+  const onResp = typeof page.on === 'function' ? r => {
+    try {
+      if (!/masssend|ajax-response/.test(r.url() || '')) return;
+      r.json?.().then?.(j => { if (j && (j.msgid || j.base_resp)) masssend = j; }).catch(() => {});
+    } catch { /* 尽力捕获 */ }
+  } : null;
+  if (onResp) page.on('response', onResp);
+  try {
+    await send.click();
+
+    // 站2：对话框1「发表（群发通知…）」——先驱动群发通知 OFF（用户偏好），再点「发表」
+    const d1 = await firstLocator(page, SEL.dialog1_ok, { timeout: 8000 });
+    if (!d1) throw mpError('publish_station_missing', '发表站2失败：对话框1「发表」未出现——先人工核对 SEL');
+    notifyResult = await driveNotifyOff(page);
+    if (notifyResult.state === 'unknown') {
+      if (!allow_notify_unknown) {
+        throw mpError('notification_toggle_not_found',
+          '群发通知 toggle 未定位（T-H2 两轮 DOM 探查同此）：用户偏好 OFF 且无法确认——按纪律不放行 masssend，只允许保存草稿。'
+          + '如用户明确接受通知状态未知，加 --allow-notify-unknown 重跑（回执会如实记录 notify_state=unknown）',
+          { notify_state: 'unknown' });
+      }
+    } else if (notifyResult.state === 'undriven') {
+      throw mpError('notification_toggle_undriven',
+        `群发通知 toggle 命中（${notifyResult.sel}）但点击后未变为 OFF：不放行 masssend，先人工核对`, notifyResult);
+    }
+    await d1.click();
+
+    // 站3：对话框2「已开启群发通知…」→「继续发表」
+    const d2 = await firstLocator(page, SEL.dialog2_ok, { timeout: 8000 });
+    if (!d2) throw mpError('publish_station_missing', '发表站3失败：对话框2「继续发表」未出现——先人工核对 SEL');
+    await d2.click();
+
+    // 站4：微信验证 QR——全文档扫描（容器 .dialog_wrp.ui-draggable，不在 weui-desktop），出码挂起等扫码
+    const t0 = Date.now();
+    let qrSeen = false;
+    while (Date.now() - t0 < qr_timeout_ms) {
+      const n = await count(page, SEL.qr_img);
+      if (n > 0) {
+        qrSeen = true;
+        if (evidence_dir) {
+          mkdirSync(evidence_dir, { recursive: true });
+          await page.screenshot({ path: join(evidence_dir, `wechat-mp-qr-${Date.now()}.png`), fullPage: false }).catch(() => {});
+        }
+      }
+      if (masssend) break;                                   // 服务端回执（ok 或错误码——跳出后统一判定）
+      if (qrSeen && n === 0) break;                          // QR 消失（扫码完成页刷新）
+      await page.waitForTimeout(2000);
+    }
+    if (!masssend) {
+      throw mpError(qrSeen ? 'qr_scan_timeout' : 'qr_not_shown',
+        qrSeen ? `微信验证码已出码但 ${Math.round((Date.now() - t0) / 1000)}s 内未等到扫码回执（msgid）：不伪造成功`
+               : '微信验证码未出现（发表链未到扫码站）——先人工核对 SEL/流程',
+        { waited_ms: Date.now() - t0 });
+    }
+  } finally {
+    if (onResp && typeof page.off === 'function') page.off('response', onResp);
+  }
+  const ret = masssend.base_resp?.ret;
+  if (ret != null && Number(ret) !== 0) {
+    throw mpError('masssend_rejected', `masssend 回执非 ok：ret=${ret} err_msg=${masssend.base_resp?.err_msg ?? ''}——不伪造成功`, { masssend });
+  }
+  const msgid = String(masssend.msgid);
+  // T-H2 live 校准回退：URL 变化兜底取 publish_id
   await page.waitForURL(/[?&](?:publish_id|id|appmsgid)=\w+/, { timeout: 15_000 }).catch(() => {});
   const url = safeUrl(page);
-  const publish_id = (url.match(/[?&]publish_id=(\w+)/) || [])[1] ?? String(draft_id);
-  return { publish_id, publish_status: 'submitted', confirmed_by: 'user', url };
+  const publish_id = (url.match(/[?&]publish_id=(\w+)/) || [])[1] ?? msgid;
+  // Phase1-02：发布后自动 readback（标题给定时）；没标题 → 如实 skipped
+  let rb = { readback: 'skipped_no_title' };
+  if (title) {
+    try { rb = { readback: await readback(page, { publish_id: msgid, title, evidence_dir }) }; }
+    catch (e) { rb = { readback: { error: e?.code ?? 'readback_failed', message: String(e?.message || e).slice(0, 200) } }; }
+  }
+  return { publish_id, msgid, publish_status: 'submitted', confirmed_by: 'user', notify_state: notifyResult.state, notify_sel: notifyResult.sel ?? null, url, ...rb };
 }
 
 /** 回读：发布记录页校验标题/链接/时间 + 截图存证；找不到 → publish_readback_mismatch。 */
@@ -347,17 +579,28 @@ if (isMain) {
       const files = visuals && existsSync(resolve(visuals))
         ? readdirSync(resolve(visuals)).filter(f => /\.(png|jpe?g|gif|webp)$/i.test(f)).map(f => resolve(visuals, f))
         : [];
-      const r = await tool.draft({ title: argOf('title') || (md.match(/^#\s+(.+)$/m) || [])[1] || '未命名', html: mdToHtml(md), visuals: files });
+      const r = await tool.draft({ title: argOf('title') || (md.match(/^#\s+(.+)$/m) || [])[1] || '未命名', html: mdToHtml(md), visuals: files, require_cover: process.argv.includes('--require-cover') });
       if (out) { mkdirSync(resolve(out, '..'), { recursive: true }); writeOut(out, { command: 'draft', ...r }); }
       process.stdout.write(JSON.stringify(r) + '\n');
+      process.exit(0); // T-H2 教训：readback/发布后页面与 CDP 连接会挂住进程——回执落盘后显式收尾
     } else if (cmd === 'publish') {
-      const r = await tool.publish({ draft_id: argOf('draft-id'), confirm_quote: argOf('confirm-quote') });
+      // Phase1-02：发表三站 + 通知 toggle OFF + QR 挂起 + 自动 readback（--title 给定时）。
+      // 通知纪律：toggle 未知默认拒发（typed notification_toggle_not_found）；
+      // --allow-notify-unknown = 用户明确授权「接受通知状态未知」时放行并如实记录。
+      const r = await tool.publish({
+        draft_id: argOf('draft-id'), confirm_quote: argOf('confirm-quote'),
+        title: argOf('title') || null, evidence_dir: argOf('evidence') || null,
+        allow_notify_unknown: process.argv.includes('--allow-notify-unknown'),
+        qr_timeout_ms: Number(argOf('qr-timeout-ms') || 300_000),
+      });
       if (out) writeOut(out, { command: 'publish', ...r });
       process.stdout.write(JSON.stringify(r) + '\n');
+      process.exit(0);
     } else if (cmd === 'readback') {
       const r = await tool.readback({ publish_id: argOf('publish-id'), title: argOf('title'), evidence_dir: argOf('evidence') });
       if (out) writeOut(out, { command: 'readback', ...r });
       process.stdout.write(JSON.stringify(r) + '\n');
+      process.exit(0);
     } else {
       process.stdout.write(JSON.stringify({ tool: 'wechat.mp.browser', version: WECHAT_MP_TOOL_VERSION, usage: '--health | draft | publish | readback（见文件头）' }) + '\n');
     }

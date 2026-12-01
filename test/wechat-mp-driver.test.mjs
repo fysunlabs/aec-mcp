@@ -21,14 +21,15 @@ const ENTRY = fileURLToPath(new URL('../host-tools/wechat-mp-browser/wechat-mp-b
 function makeLocator(rows, i = 0, sel = '') {
   const loc = {
     _filled: [], _clicked: 0, _files: null,
-    async waitFor() { if (!rows[i] && !sel) throw new Error('timeout'); return loc; },
-    async count() { return rows.length; },
+    async waitFor() { if (!rows[i]) throw new Error('timeout'); return loc; },
+    async count() { if (rows[i]?.onCount) rows[i].onCount(); return rows.length; },
     async fill(v) { loc._filled.push(v); if (rows[i]?.onFill) rows[i].onFill(v); },
     async click() { loc._clicked++; if (rows[i]?.onClick) rows[i].onClick(); },
     async innerText() { return rows[i]?.text ?? ''; },
     async getAttribute(name) { return rows[i]?.attrs?.[name] ?? null; },
     async setInputFiles(files) { loc._files = files; if (rows[i]?.onFiles) rows[i].onFiles(files); },
     async screenshot() {},
+    async evaluate(fn, arg) { return fn(rows[i]?.el ?? {}, arg); },
     locator(s) { return makeLocator(rows[i]?.children?.[s] ?? [], 0, s); },
     first() { return makeLocator(rows, 0, sel); },
     nth(n) { return makeLocator(rows, n, sel); },
@@ -36,10 +37,10 @@ function makeLocator(rows, i = 0, sel = '') {
   return loc;
 }
 
-function fakePage({ url = '', bodyText = '', locators = {}, keyboardHtml = null, screenshots = [] } = {}) {
+function fakePage({ url = '', bodyText = '', locators = {}, keyboardHtml = null, screenshots = [], responses = [], evaluateImpl = null } = {}) {
   const state = { url };
   const page = {
-    _keyboardText: null, _pressed: [],
+    _keyboardText: null, _pressed: [], _cbs: [],
     goto: async (u) => { if (locators.goto) locators.goto(u); state.url = locators.gotoUrl?.(u) ?? u; },
     url: () => state.url,
     locator: (sel) => locators[sel] ?? makeLocator([], 0, sel),
@@ -47,10 +48,25 @@ function fakePage({ url = '', bodyText = '', locators = {}, keyboardHtml = null,
       insertText: async (t) => { page._keyboardText = t; if (keyboardHtml) keyboardHtml(t); },
       press: async (k) => { page._pressed.push(k); },
     },
-    evaluate: async () => bodyText,
+    evaluate: async (fn, arg) => (evaluateImpl ? evaluateImpl(fn, arg) : bodyText),
     screenshot: async (o) => { screenshots.push(o.path); },
     close: async () => {},
+    on: (ev, cb) => { if (ev === 'response') page._cbs.push(cb); },
+    off: (ev, cb) => { if (ev === 'response') page._cbs = page._cbs.filter(x => x !== cb); },
+    waitForTimeout: async () => {},
+    waitForURL: async () => {},
+    // 测试注入：模拟 masssend XHR 回执送达（真机由 page.on('response') 捕获）
+    fireResponse: (json) => {
+      const resp = { url: () => 'https://mp.weixin.qq.com/cgi-bin/masssend?t=ajax-response', json: async () => json };
+      for (const cb of page._cbs) cb(resp);
+    },
   };
+  if (responses.length) {
+    // 测试注入：首次截图（QR 出码存证点）时模拟 masssend 回执送达——与真机时序一致
+    //（注册监听→点发表→出码截图→用户扫码→XHR 回执）。
+    const raw = page.screenshot;
+    page.screenshot = async (o) => { await raw(o); for (const j of responses) page.fireResponse(j); };
+  }
   return page;
 }
 
@@ -106,28 +122,96 @@ test('T-H2 createDraft：字段注入+图片上传+保存取 draft_id；编辑�
   assert.equal(r.draft_id, '1', '编辑 URL id=1 → draft_id');
   assert.equal(r.visuals_uploaded, 1);
 
-  const noBody = fakePage({ locators: { gotoUrl: (u) => u } });
+  const noBody = fakePage({ locators: { [SEL.title]: makeLocator([{}]), gotoUrl: (u) => u } });
   await assert.rejects(() => createDraft(noBody, { title: 't' }), e => e.code === 'editor_not_found');
 
   const notLogin = fakePage({ locators: { gotoUrl: () => 'https://mp.weixin.qq.com/cgi-bin/loginpage' } });
   await assert.rejects(() => createDraft(notLogin, { title: 't' }), e => e.code === 'login_required');
 });
 
-test('T-H2 publish：无确认原话 → publish_confirm_required；有 → 提交并标 confirmed_by=user', async () => {
+test('Phase1-02 publish：无确认原话 → publish_confirm_required（不变）', async () => {
   await assert.rejects(() => publish(fakePage(), { draft_id: '7' }), e => e.code === 'publish_confirm_required');
+});
 
-  let confirmClicked = 0;
-  const page = fakePage({
+test('Phase1-02 publish 三站全链：toggle ON→OFF、对话框1/2、QR 回执 msgid、自动 readback', async () => {
+  const switchEl = { getAttribute: () => null, checked: true, className: 'weui-desktop-switch on' };
+  const responses = [{ base_resp: { ret: 0, err_msg: 'ok' }, msgid: 2247483659 }];
+  let page;
+  const fire = () => { for (const j of responses) page.fireResponse(j); };
+  page = fakePage({
     locators: {
-      [SEL.publish_btn]: makeLocator([{ onClick: () => {} }]),
-      [SEL.confirm_ok]: makeLocator([{ onClick: () => confirmClicked++ }]),
+      [SEL.mass_send]: makeLocator([{ onClick: () => {} }]),
+      [SEL.dialog1_ok]: makeLocator([{ onClick: () => {} }]),
+      [SEL.notify_switch[0]]: makeLocator([{ el: switchEl, onClick: () => { switchEl.checked = false; } }]),
+      [SEL.dialog2_ok]: makeLocator([{ onClick: () => {} }]),
+      [SEL.qr_img]: makeLocator([{ el: {}, onCount: fire }]),
+      [SEL.publish_list_row]: makeLocator([
+        { text: 'Phase1-02 标题 已发表', children: { a: [{ attrs: { href: '/s?__biz=x' } }] } },
+      ]),
     },
   });
-  const r = await publish(page, { draft_id: '7', confirm_quote: '发布这篇，我知道在发公众号' });
-  assert.equal(r.publish_id, '7');
+  const r = await publish(page, { draft_id: '100000004', confirm_quote: '发布这篇，我知道在发公众号', title: 'Phase1-02 标题', qr_timeout_ms: 10_000 });
+  assert.equal(r.msgid, '2247483659');
+  assert.equal(r.publish_id, '2247483659', 'URL 无 publish_id 时回退 msgid');
+  assert.equal(r.notify_state, 'off', '群发通知 toggle 被驱动为 OFF');
+  assert.equal(r.readback.title, 'Phase1-02 标题', '发布后自动 readback 命中');
   assert.equal(r.confirmed_by, 'user');
-  assert.equal(r.publish_status, 'submitted');
-  assert.equal(confirmClicked, 1, '确认对话框点了一次');
+});
+
+test('Phase1-02 publish 通知纪律：toggle 未知 → typed notification_toggle_not_found 且不放行 masssend', async () => {
+  const d2 = makeLocator([{ onClick: () => {} }]);
+  const page = fakePage({
+    locators: {
+      [SEL.mass_send]: makeLocator([{ onClick: () => {} }]),
+      [SEL.dialog1_ok]: makeLocator([{ onClick: () => {} }]),
+      [SEL.dialog2_ok]: d2,
+    },
+  });
+  await assert.rejects(
+    () => publish(page, { draft_id: '7', confirm_quote: '发', qr_timeout_ms: 500 }),
+    e => e.code === 'notification_toggle_not_found');
+  assert.equal(d2._clicked, 0, '未确认 OFF 前不点「继续发表」——只允许保存草稿');
+});
+
+test('Phase1-02 publish --allow-notify-unknown：明确授权才放行（如实记录 unknown）', async () => {
+  const page = fakePage({
+    locators: {
+      [SEL.mass_send]: makeLocator([{ onClick: () => {} }]),
+      [SEL.dialog1_ok]: makeLocator([{ onClick: () => {} }]),
+      [SEL.dialog2_ok]: makeLocator([{ onClick: () => {} }]),
+    },
+  });
+  // 无 QR（fake 计数 0）→ qr_not_shown；关键断言是通知未知被放行（错误码不再是 notification_toggle_*）
+  await assert.rejects(
+    () => publish(page, { draft_id: '7', confirm_quote: '发', allow_notify_unknown: true, qr_timeout_ms: 400 }),
+    e => e.code === 'qr_not_shown');
+});
+
+test('Phase1-02 publish QR 挂起：出码无回执 → qr_scan_timeout；回执 ret≠0 → masssend_rejected', async () => {
+  const offSwitch = { getAttribute: () => null, checked: false, className: '' };
+  let pageQr;
+  const fireNone = () => {};
+  const qrOnly = fakePage({ locators: { [SEL.mass_send]: makeLocator([{}]), [SEL.dialog1_ok]: makeLocator([{}]), [SEL.notify_switch[0]]: makeLocator([{ el: offSwitch }]), [SEL.dialog2_ok]: makeLocator([{}]), [SEL.qr_img]: makeLocator([{ el: {}, onCount: fireNone }]) } });
+  await assert.rejects(
+    () => publish(qrOnly, { draft_id: '7', confirm_quote: '发', qr_timeout_ms: 400 }),
+    e => e.code === 'qr_scan_timeout');
+
+  const responses = [{ base_resp: { ret: 720006, err_msg: 'invalid satisfy' } }];
+  let pageRj;
+  const fireRj = () => { for (const j of responses) pageRj.fireResponse(j); };
+  const rejected = fakePage({
+    locators: { [SEL.mass_send]: makeLocator([{}]), [SEL.dialog1_ok]: makeLocator([{}]), [SEL.notify_switch[0]]: makeLocator([{ el: offSwitch }]), [SEL.dialog2_ok]: makeLocator([{}]), [SEL.qr_img]: makeLocator([{ el: {}, onCount: fireRj }]) },
+  });
+  pageRj = rejected;
+  await assert.rejects(
+    () => publish(rejected, { draft_id: '7', confirm_quote: '发', qr_timeout_ms: 10_000 }),
+    e => e.code === 'masssend_rejected');
+});
+
+test('Phase1-02 publish 站1缺失：mass_send 不存在 → publish_station_missing（typed，不猜按钮）', async () => {
+  await assert.rejects(
+    () => publish(fakePage(), { draft_id: '7', confirm_quote: '发' }),
+    e => e.code === 'publish_station_missing');
 });
 
 test('T-H2 readback：命中标题 → 链接+截图存证；未命中 → publish_readback_mismatch（不伪造成功）', async t => {
