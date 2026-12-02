@@ -41,7 +41,7 @@ export function createLocalHandlers(store = null, { env = process.env, rerankFn 
   // 旧行为逐字节不变（R-001）。**flag on 且宿主身份解析不到 → 显式 scope_absent
   // 错误（不再静默回退混租召回/写 unknown_owner）——多租户宿主必须先修好身份
   //（rolesDb 设备行 tenant / 凭据 subject），或显式关闭 flag。**
-  const scopeEnabled = () => String(env.AEC_MCP_LOCAL_SCOPE ?? '0') === '1';
+  const scopeEnabled = () => String(env.AEC_MCP_LOCAL_SCOPE ?? '1') === '1';
   const resolveScope = async () => {
     if (!scopeEnabled()) return null;
     const s = typeof scope === 'function' ? await scope() : scope;
