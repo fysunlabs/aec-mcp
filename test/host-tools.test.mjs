@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { HostMksStore, migrateHostMks } from '../src/mks/store.mjs';
 import { HostToolStore } from '../src/tools/store.mjs';
 import { CredentialVault } from '../src/tools/vault.mjs';
+import { generateSigningKeypair, signDigest } from '../src/mks/federation-sign.mjs';
 
 function tempDb(t) {
   const root = mkdtempSync(join(tmpdir(), 'aec-mcp-tools-'));
@@ -76,6 +77,40 @@ test('HTR：install 默认 dry-run；confirm 落盘+登记；verify 对账；篡
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM host_tool_usage').get().n, 1);
 });
 
+test('HTR-V：install 验签——required 缺签名拒绝、正确签名落库、错签/错钥拒绝', t => {
+  const { root, store } = tempDb(t);
+  const kp = generateSigningKeypair();
+  const other = generateSigningKeypair();
+  const src = fakeTool(root, 'signed-tool');
+  const strict = new HostToolStore({ db: store.db, env: {}, rootDir: join(root, 'tools'), trustedKeys: [kp.publicKey], requireSignature: true });
+  assert.throws(() => strict.install({ tool_id: 'signed.tool', version: '1.0.0', sourceDir: src, entrypoint: 'index.mjs', confirm: true }),
+    e => e.code === 'tool_signature_required', 'required 模式缺签名必须拒绝');
+  // 先 dry-run 取 digest，再对 digest 签名（签名覆盖 payload digest）
+  const plain = new HostToolStore({ db: store.db, env: {}, rootDir: join(root, 'tools') });
+  const dry = plain.install({ tool_id: 'signed.tool', version: '1.0.0', sourceDir: src, entrypoint: 'index.mjs' });
+  const signature = signDigest(dry.digest, kp.privateKey);
+  const inst = strict.install({ tool_id: 'signed.tool', version: '1.0.0', sourceDir: src, entrypoint: 'index.mjs', signature, confirm: true });
+  assert.equal(inst.status, 'installed');
+  assert.equal(inst.signature_status, 'verified');
+  assert.equal(inst.signature_trust, 'trusted');
+  const row = store.db.prepare("SELECT signature,review_status FROM host_tool WHERE tool_id='signed.tool'").get();
+  assert.equal(row.signature, signature);
+  assert.equal(row.review_status, 'signed');
+  assert.equal(strict.verify({ tool_id: 'signed.tool', version: '1.0.0' }).signature_ok, true);
+  // 错签名 / 错公钥拒绝，且不落库
+  assert.throws(() => strict.install({ tool_id: 'signed.tool', version: '1.0.1', sourceDir: src, entrypoint: 'index.mjs', signature: 'AAAA', confirm: true }),
+    e => e.code === 'tool_signature_invalid');
+  assert.throws(() => strict.install({ tool_id: 'signed.tool', version: '1.0.2', sourceDir: src, entrypoint: 'index.mjs', signature: signDigest(dry.digest, other.privateKey), confirm: true }),
+    e => e.code === 'tool_signature_invalid');
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM host_tool WHERE tool_id='signed.tool'").get().n, 1);
+  // 环境变量可信钥：AEC_TOOL_TRUSTED_KEYS + AEC_TOOL_REQUIRE_SIGNATURE
+  const pem = join(root, 'trusted.pem');
+  writeFileSync(pem, kp.publicKey, 'utf8');
+  const envStore = new HostToolStore({ db: store.db, env: { AEC_TOOL_TRUSTED_KEYS: pem, AEC_TOOL_REQUIRE_SIGNATURE: '1' }, rootDir: join(root, 'tools2') });
+  const envInst = envStore.install({ tool_id: 'signed.tool', version: '2.0.0', sourceDir: src, entrypoint: 'index.mjs', signature, confirm: false });
+  assert.equal(envInst.signature_status, 'verified', '环境变量可信钥验签通过');
+});
+
 test('HCV：fake provider 只存 secret_ref；明文不进 DB/日志；未开 ALLOW_FAKE 时锁定', t => {
   const { root, store } = tempDb(t);
   const dbPath = join(root, 'host-mks.sqlite');
@@ -101,9 +136,28 @@ test('HCV：fake provider 只存 secret_ref；明文不进 DB/日志；未开 AL
   // 未开 ALLOW_FAKE：set/get 锁定（fake 绝不静默可用）
   const locked = new CredentialVault({ db: store.db, env: {}, provider: 'fake' });
   assert.throws(() => locked.set({ provider: 'wechat_mp', slot: 'cookie', plaintext: 'x' }), e => e.code === 'fake_provider_locked');
-  // 真实 provider 未接线：typed provider_not_configured + remediation
-  const real = new CredentialVault({ db: store.db, env: { AEC_VAULT_ALLOW_FAKE: '1', AEC_VAULT_PROVIDER: 'dpapi' }, provider: 'dpapi' });
-  assert.throws(() => real.set({ provider: 'wechat_mp', slot: 'cookie', plaintext: 'x' }), e => e.code === 'provider_not_configured');
+  // Windows DPAPI 真机：明文只经 stdin，密文落 0600 文件，DB 仍只有 ref。
+  const real = new CredentialVault({
+    db: store.db,
+    env: { AEC_VAULT_ALLOW_FAKE: '1', AEC_VAULT_PROVIDER: 'dpapi', AEC_VAULT_DIR: join(root, 'vault') },
+    provider: 'dpapi',
+  });
+  if (process.platform === 'win32') {
+    const DPAPI_SECRET = 'dpapi-cookie-PLAINTEXT-7a1';
+    const dr = real.set({ provider: 'wechat_mp', account_id: 'acc_dp', slot: 'dpapi_cookie', plaintext: DPAPI_SECRET, scopes: ['publish'] });
+    assert.match(dr.secret_ref, /^dpapi:aec\/acc_dp\/dpapi_cookie$/);
+    assert.equal(JSON.stringify(dr).includes(DPAPI_SECRET), false, '回执不含明文');
+    const file = real.dpapiPath(dr.secret_ref);
+    assert.ok(existsSync(file), 'DPAPI 密文文件存在');
+    assert.equal(readFileSync(file, 'utf8').includes(DPAPI_SECRET), false, '密文文件不含明文');
+    assert.equal(readFileSync(dbPath).includes(Buffer.from(DPAPI_SECRET)), false, 'DB 不含明文');
+    assert.equal(real.get({ secret_ref: dr.secret_ref }).plaintext, DPAPI_SECRET, 'DPAPI 解密回原文');
+    assert.equal(real.delete({ secret_ref: dr.secret_ref }).status, 'revoked');
+    assert.equal(existsSync(file), false, '撤销删除密文文件');
+    assert.throws(() => real.get({ secret_ref: dr.secret_ref }), e => e.code === 'secret_not_found');
+  } else {
+    assert.throws(() => real.set({ provider: 'wechat_mp', slot: 'cookie', plaintext: 'x' }), e => e.code === 'provider_unavailable');
+  }
   // delete → revoked
   assert.equal(vault.delete({ secret_ref: res.secret_ref }).status, 'revoked');
   assert.equal(vault.status({ provider: 'wechat_mp' }).status, 'revoked');

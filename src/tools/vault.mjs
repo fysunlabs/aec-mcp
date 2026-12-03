@@ -6,9 +6,68 @@
 //   - 任何日志/回执/导出/测试断言都不得出现明文；本模块 API 不打印 secret。
 // spike 交付：adapter 接口 + fake provider（内存态，仅测试/显式 dev）+
 // keychain/dpapi/libsecret 占位（未配置时 typed not_configured + remediation）。
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 const PROVIDERS = ['fake', 'dpapi', 'keychain', 'libsecret'];
+
+// Windows DPAPI（当前用户作用域）：明文只经 stdin 进入 PowerShell，密文写 0600 文件。
+// 命令行不含明文；stdout 用 base64 传回，避免控制台编码损坏二进制/多字节字符。
+const DPAPI_PROTECT_PS = [
+  '$ErrorActionPreference = "Stop"',
+  '$s = [Console]::In.ReadToEnd()',
+  '$sec = ConvertTo-SecureString -String $s -AsPlainText -Force',
+  '$enc = ConvertFrom-SecureString -SecureString $sec',
+  '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($enc)))',
+].join('; ');
+const DPAPI_UNPROTECT_PS = [
+  '$ErrorActionPreference = "Stop"',
+  '$b64 = [Console]::In.ReadToEnd()',
+  '$enc = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))',
+  '$sec = ConvertTo-SecureString -String $enc',
+  '$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)',
+  'try { $p = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }',
+  '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($p)))',
+].join('; ');
+
+function powershellExe(env = process.env) {
+  if (env.AEC_POWERSHELL) return env.AEC_POWERSHELL;
+  return process.platform === 'win32' ? 'powershell.exe' : null;
+}
+
+const vaultFileName = (secretRef) => createHash('sha256').update(String(secretRef)).digest('hex') + '.dpapi';
+
+function dpapiProtect(plaintext, env) {
+  const exe = powershellExe(env);
+  if (process.platform !== 'win32' || !exe) {
+    throw Object.assign(new Error('DPAPI 只在 Windows 可用（其他平台请用 keychain/libsecret）'), { code: 'provider_unavailable', provider: 'dpapi' });
+  }
+  try {
+    const out = execFileSync(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', DPAPI_PROTECT_PS],
+      { input: plaintext, encoding: 'utf8', timeout: 15000, windowsHide: true });
+    return Buffer.from(String(out).trim(), 'base64').toString('utf8');
+  } catch (e) {
+    throw Object.assign(new Error(`DPAPI 加密失败：${String(e?.message ?? e).slice(0, 160)}`), { code: 'dpapi_protect_failed' });
+  }
+}
+
+function dpapiUnprotect(cipherText, env) {
+  const exe = powershellExe(env);
+  if (process.platform !== 'win32' || !exe) {
+    throw Object.assign(new Error('DPAPI 只在 Windows 可用'), { code: 'provider_unavailable', provider: 'dpapi' });
+  }
+  const b64 = Buffer.from(String(cipherText), 'utf8').toString('base64');
+  try {
+    const out = execFileSync(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', DPAPI_UNPROTECT_PS],
+      { input: b64, encoding: 'utf8', timeout: 15000, windowsHide: true });
+    return Buffer.from(String(out).trim(), 'base64').toString('utf8');
+  } catch (e) {
+    throw Object.assign(new Error(`DPAPI 解密失败：${String(e?.message ?? e).slice(0, 160)}`), { code: 'dpapi_unprotect_failed' });
+  }
+}
 
 export class CredentialVault {
   constructor({ db, env = process.env, provider = null, fakeStore = null, now = () => new Date().toISOString() } = {}) {
@@ -20,7 +79,10 @@ export class CredentialVault {
     this.providerName = PROVIDERS.includes(chosen) ? chosen
       : (process.platform === 'win32' ? 'dpapi' : process.platform === 'darwin' ? 'keychain' : 'libsecret');
     this.fake = fakeStore ?? new Map(); // 仅 fake provider 使用；进程内内存态，永不落盘
+    this.vaultDir = env.AEC_VAULT_DIR || join(env.HOME || env.USERPROFILE || homedir(), '.config', 'aec', 'vault');
   }
+
+  dpapiPath(secret_ref) { return join(this.vaultDir, vaultFileName(secret_ref)); }
 
   /** 解析 secret_ref 前缀 → provider。 */
   static ref(provider, account_id, slot) {
@@ -35,7 +97,11 @@ export class CredentialVault {
     }
     const secret_ref = CredentialVault.ref(this.providerName, account_id, slot);
     if (this.providerName === 'fake') this.fake.set(secret_ref, plaintext);
-    else throw Object.assign(new Error(
+    else if (this.providerName === 'dpapi') {
+      const cipherText = dpapiProtect(plaintext, this.env);
+      mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
+      writeFileSync(this.dpapiPath(secret_ref), cipherText, { encoding: 'utf8', mode: 0o600 });
+    } else throw Object.assign(new Error(
       `${this.providerName} provider 未接线：本 spike 只交付 adapter 接口与 fake provider（测试用）。真实凭据请继续放 OS keychain，并把 secret_ref 登记进来（Phase 0.6 T0-3 正式工单）`
     ), { code: 'provider_not_configured', remediation: 'aec tool 命令不动凭据；用宿主 keychain 工具写入后，把 secret_ref 交给 aec_local.describe(aspect="credentials") 可见' });
     const credential_id = `cred_${randomUUID().slice(0, 12)}`;
@@ -57,6 +123,11 @@ export class CredentialVault {
       if (!this.fake.has(secret_ref)) throw Object.assign(new Error(`secret_ref 未登记：${secret_ref}`), { code: 'secret_not_found' });
       return { secret_ref, plaintext: this.fake.get(secret_ref) };
     }
+    if (this.providerName === 'dpapi') {
+      const file = this.dpapiPath(secret_ref);
+      if (!existsSync(file)) throw Object.assign(new Error(`secret_ref 未登记：${secret_ref}`), { code: 'secret_not_found' });
+      return { secret_ref, plaintext: dpapiUnprotect(readFileSync(file, 'utf8'), this.env) };
+    }
     throw Object.assign(new Error(`${this.providerName} provider 未接线（同 set）`), { code: 'provider_not_configured' });
   }
 
@@ -64,6 +135,11 @@ export class CredentialVault {
     if (this.providerName === 'fake') {
       if (String(this.env.AEC_VAULT_ALLOW_FAKE ?? '') !== '1') throw Object.assign(new Error('fake provider 仅限测试'), { code: 'fake_provider_locked' });
       this.fake.delete(secret_ref);
+      this.db.prepare("UPDATE host_credential SET status='revoked', updated_at=? WHERE secret_ref=?").run(this.now(), secret_ref);
+      return { secret_ref, status: 'revoked' };
+    }
+    if (this.providerName === 'dpapi') {
+      rmSync(this.dpapiPath(secret_ref), { force: true });
       this.db.prepare("UPDATE host_credential SET status='revoked', updated_at=? WHERE secret_ref=?").run(this.now(), secret_ref);
       return { secret_ref, status: 'revoked' };
     }

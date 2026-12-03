@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { verifySignature } from '../mks/federation-sign.mjs';
 
 const nowIso = () => new Date().toISOString();
 
@@ -43,30 +44,58 @@ function digestDir(dir) {
 }
 
 export class HostToolStore {
-  constructor({ db, env = process.env, rootDir = null } = {}) {
+  constructor({ db, env = process.env, rootDir = null, trustedKeys = null, requireSignature = null } = {}) {
     require(db, 'tools_db_required');
     this.db = db;
     this.env = env;
     this.root = rootDir || env.AEC_TOOLS_DIR || join(env.HOME || env.USERPROFILE || homedir(), '.config', 'aec', 'tools');
+    this.trustedKeys = normalizeKeys(trustedKeys ?? loadTrustedKeys(env));
+    this.requireSignature = requireSignature ?? String(env.AEC_TOOL_REQUIRE_SIGNATURE ?? '') === '1';
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
+  }
+
+  /** 安装签名对账：签名覆盖 payload digest；信任锚来自 trustedKeys（或显式 signer）。 */
+  checkSignature({ digest, signature = null, signerPublicKey = null } = {}) {
+    if (!signature) return { ok: false, status: 'unsigned', reason: 'tool_signature_absent' };
+    const anchored = this.trustedKeys.length > 0;
+    const candidates = anchored ? this.trustedKeys : (signerPublicKey ? [signerPublicKey] : []);
+    if (!candidates.length) return { ok: false, status: 'untrusted', reason: 'tool_trusted_keys_missing' };
+    const ok = candidates.some((k) => verifySignature(digest, signature, k));
+    return ok ? { ok: true, status: 'verified', anchored }
+      : { ok: false, status: 'invalid', reason: 'tool_signature_invalid' };
   }
 
   installDir(toolId, version, digestNoPrefix) { return join(this.root, toolId, version, digestNoPrefix); }
 
   /** 安装（默认 dry-run）。sourceDir 至少含一个文件；entrypoint 相对 sourceDir。 */
-  install({ tool_id, version, sourceDir, kind = 'script', entrypoint = null, platform = process.platform, license = null, publisher = null, confirm = false, metadata = null }) {
+  install({ tool_id, version, sourceDir, kind = 'script', entrypoint = null, platform = process.platform, license = null, publisher = null, confirm = false, metadata = null, signature = null, signerPublicKey = null }) {
     require(tool_id && version, 'tool_ref_required', 'tool_id 与 version 必填');
     require(sourceDir && existsSync(sourceDir), 'tool_source_missing', `sourceDir 不存在：${sourceDir}`);
     const files = listFiles(sourceDir);
     require(files.length > 0, 'tool_source_empty', `sourceDir 没有文件：${sourceDir}`);
     if (entrypoint) require(existsSync(join(sourceDir, entrypoint)), 'tool_entry_missing', `entrypoint 不在 sourceDir 内：${entrypoint}`);
     const digest = digestDir(sourceDir);
+    const sig = this.checkSignature({ digest, signature, signerPublicKey });
+    if (this.requireSignature && !sig.ok) {
+      const code = sig.status === 'unsigned' ? 'tool_signature_required'
+        : sig.status === 'untrusted' ? 'tool_trusted_keys_missing' : 'tool_signature_invalid';
+      throw Object.assign(new Error(`工具安装签名校验失败：${sig.reason}`), { code });
+    }
+    if (signature && !sig.ok) {
+      throw Object.assign(new Error(`工具安装签名校验失败：${sig.reason}`),
+        { code: sig.status === 'untrusted' ? 'tool_trusted_keys_missing' : 'tool_signature_invalid' });
+    }
+    if (this.requireSignature && signature && !sig.anchored) {
+      throw Object.assign(new Error('requireSignature 模式必须有可信公钥（trustedKeys/AEC_TOOL_TRUSTED_KEYS）'), { code: 'tool_trusted_keys_missing' });
+    }
     const target = this.installDir(tool_id, version, digest.slice(7));
     const plan = {
       tool_id, version, kind, digest, files: files.length,
       target: target.slice(this.root.length + 1) ? `<tools>/${tool_id}/${version}/${digest.slice(7)}` : target,
       bytes: files.reduce((n, p) => n + 0 + (existsSync(p) ? 0 : 0), 0) + files.map(p => { try { return readFileSync(p).length; } catch { return 0; } }).reduce((a, b) => a + b, 0),
       dry_run: !confirm,
+      signature_status: sig.status,
+      signature_trust: sig.ok ? (sig.anchored ? 'trusted' : 'caller_supplied') : null,
     };
     if (!confirm) return { ...plan, status: 'dry_run', next: '确认无误后带 --confirm 重新执行安装' };
     mkdirSync(target, { recursive: true, mode: 0o700 });
@@ -76,12 +105,12 @@ export class HostToolStore {
       mkdirSync(dst.slice(0, dst.length - rel.length), { recursive: true, mode: 0o700 });
       cpSync(f, dst);
     }
-    writeFileSync(join(target, 'manifest.json'), JSON.stringify({ tool_id, version, kind, digest, entrypoint, platform, installed_at: nowIso(), metadata: metadata ?? {} }, null, 2), { mode: 0o600 });
+    writeFileSync(join(target, 'manifest.json'), JSON.stringify({ tool_id, version, kind, digest, entrypoint, platform, installed_at: nowIso(), signature: signature ?? null, metadata: metadata ?? {} }, null, 2), { mode: 0o600 });
     const row = {
-      tool_id, version, kind, digest, signature: null, source: 'local',
+      tool_id, version, kind, digest, signature: signature ?? null, source: 'local',
       publisher: publisher ?? null, license: license ?? null, platform, entrypoint,
-      status: 'installed', review_status: 'local', installed_at: nowIso(),
-      metadata_json: JSON.stringify(metadata ?? {}),
+      status: 'installed', review_status: sig.ok ? 'signed' : 'local', installed_at: nowIso(),
+      metadata_json: JSON.stringify({ ...(metadata ?? {}), ...(signerPublicKey ? { signer_public_key: signerPublicKey } : {}) }),
     };
     this.db.prepare(`INSERT INTO host_tool(tool_id,version,kind,digest,signature,source,publisher,license,platform,entrypoint,permissions_json,health_json,status,review_status,installed_at,metadata_json)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -103,10 +132,16 @@ export class HostToolStore {
     require(row, 'tool_not_found', `未安装 ${tool_id}@${version}`);
     const dir = this.installDir(tool_id, version, String(row.digest).slice(7));
     const onDisk = existsSync(dir) ? digestDir(dir) : null;
-    const ok = onDisk === row.digest;
+    let signatureOk = null;
+    if (row.signature) {
+      let signer = null;
+      try { signer = JSON.parse(row.metadata_json || '{}').signer_public_key ?? null; } catch { /* bad metadata */ }
+      signatureOk = this.checkSignature({ digest: row.digest, signature: row.signature, signerPublicKey: signer }).ok;
+    }
+    const ok = onDisk === row.digest && signatureOk !== false;
     if (ok) this.db.prepare('UPDATE host_tool SET status=?, last_health_at=? WHERE tool_id=? AND version=? AND digest=?').run('installed', nowIso(), tool_id, version, row.digest);
     else this.db.prepare('UPDATE host_tool SET status=? WHERE tool_id=? AND version=? AND digest=?').run('stale', tool_id, version, row.digest);
-    return { tool_id, version, ok, digest: row.digest, on_disk: onDisk, status: ok ? 'installed' : 'stale' };
+    return { tool_id, version, ok, digest: row.digest, on_disk: onDisk, signature_ok: signatureOk, status: ok ? 'installed' : 'stale' };
   }
 
   /** health：entrypoint 支持 --health 时真实跑一次（5s 超时）；否则只做 verify。 */
@@ -146,6 +181,24 @@ export class HostToolStore {
     this.db.prepare('UPDATE host_tool SET last_used_at=? WHERE tool_id=? AND version=?').run(nowIso(), tool_id, version);
     return { usage_id };
   }
+}
+
+function normalizeKeys(keys) {
+  const list = Array.isArray(keys) ? keys : (keys ? [keys] : []);
+  return list.flatMap((k) => String(k).match(/-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g) ?? []).filter(Boolean);
+}
+
+function loadTrustedKeys(env = {}) {
+  const file = env.AEC_TOOL_TRUSTED_KEYS;
+  if (!file) return [];
+  try {
+    const text = readFileSync(file, 'utf8');
+    if (file.toLowerCase().endsWith('.json')) {
+      const parsed = JSON.parse(text);
+      return normalizeKeys(Array.isArray(parsed) ? parsed : parsed.keys);
+    }
+    return normalizeKeys(text);
+  } catch { return []; }
 }
 
 function require(ok, code, message) {

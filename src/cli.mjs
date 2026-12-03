@@ -165,6 +165,8 @@ if (cmd === 'roles') {
         tool_id: toolId, version: toolVersion, sourceDir: source,
         kind: valueOfT('--kind') || 'script', entrypoint: valueOfT('--entrypoint') || null,
         license: valueOfT('--license') || null, publisher: valueOfT('--publisher') || null,
+        signature: valueOfT('--signature') || null,
+        signerPublicKey: (() => { const p = valueOfT('--signer-pubkey'); return p ? readFileSync(p, 'utf8') : null; })(),
         confirm,
       });
       console.log(JSON.stringify(res, null, 2));
@@ -178,7 +180,7 @@ if (cmd === 'roles') {
       if (!toolId || !toolVersion) die('remove 需要 <tool_id>@<version>');
       console.log(JSON.stringify(tools.remove({ tool_id: toolId, version: toolVersion, confirm }), null, 2));
     } else {
-      die(`未知子命令 ${sub}；用法：aec-mcp tool [list|install <id>@<ver> --source <dir> [--confirm]|verify|health|remove]`);
+      die(`未知子命令 ${sub}；用法：aec-mcp tool [list|install <id>@<ver> --source <dir> [--signature <b64> --signer-pubkey <pem>] [--confirm]|verify|health|remove]`);
     }
   } catch (e) {
     die(`${e?.code || 'error'}: ${e?.message || e}`);
