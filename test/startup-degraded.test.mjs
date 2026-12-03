@@ -32,7 +32,15 @@ const handshakeAsync = async (env, { expectWarn = false } = {}) => {
     const t = setTimeout(() => resolve(false), 20000);
     child.stdout.on('data', function check(d) { if (String(d).includes('"serverInfo"')) { clearTimeout(t); child.kill(); resolve(true); } });
   });
-  rmSync(dir, { recursive: true, force: true });
+  if (!child.killed) child.kill();
+  await new Promise(resolve => {
+    if (child.exitCode !== null) return resolve();
+    const t = setTimeout(resolve, 3000);
+    child.once('exit', () => { clearTimeout(t); resolve(); });
+  });
+  for (let i = 0; i < 20; i++) {
+    try { rmSync(dir, { recursive: true, force: true }); break; } catch { await new Promise(r => setTimeout(r, 100)); }
+  }
   return { ok, stdout, stderr };
 };
 

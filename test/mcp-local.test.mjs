@@ -11,7 +11,7 @@ import { createMcpV2 } from '../src/mcp.mjs';
 import { HostMksStore } from '../src/mks/store.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'aec-local-'));
-const envNode = { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_NODE_ID: 'host:local-1' };
+const envNode = { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0', AEC_MCP_NODE_ID: 'host:local-1' };
 const call = (s, name, args = {}) => s._registeredTools[name].handler(args);
 import { existsSync } from 'node:fs';
 

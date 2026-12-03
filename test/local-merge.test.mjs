@@ -17,7 +17,7 @@ const call = (s, name, args = {}) => s._registeredTools[name].handler(args);
 const sc = (r) => r.structuredContent;
 const fakeKernel = { async call() { return { code: 'no_match' }; } };
 const envFor = (dir, extra = {}) => ({
-  AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_NODE_ID: 'host:merge-test',
+  AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0', AEC_MCP_NODE_ID: 'host:merge-test',
   AEC_MCP_HOST_MKS_DB: join(dir, 'host-mks.sqlite'), ...extra,
 });
 

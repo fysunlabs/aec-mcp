@@ -26,7 +26,7 @@ test('flag 关：recall 不含 rerank 字段（逐字节等价旧路径）', asy
   const { dir, store } = mkStore();
   try {
     seed(store);
-    const s = createLocalMcp(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MKS_RERANK: '0' } });
+    const s = createLocalMcp(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0', AEC_MKS_RERANK: '0' } });
     const r = (await call(s, 'recall', { query: 'rerank' })).structuredContent;
     assert.equal(r.code, 'ok');
     assert.equal('rerank' in r, false, '不应出现 rerank 字段');
@@ -38,7 +38,7 @@ test('flag 开 + 注入 rerankFn：items 重排、applied=true，回执无 usage
   const { dir, store } = mkStore();
   try {
     const { a, b } = seed(store);
-    const env = { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MKS_RERANK: '1' };
+    const env = { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0', AEC_MKS_RERANK: '1' };
     const rerankFn = async (q, items) => ({
       ok: true, model: 'mock-model', prompt_version: 'mks-rerank/v1',
       ranked: [{ ref: b.memory_id, why: '直接相关' }, { ref: a.memory_id, why: '弱相关' }],
@@ -62,7 +62,7 @@ test('flag 开 + rerankFn 抛错：回落词法原序、applied=false，检索�
   const { dir, store } = mkStore();
   try {
     seed(store);
-    const env = { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MKS_RERANK: '1' };
+    const env = { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0', AEC_MKS_RERANK: '1' };
     const rerankFn = async () => { throw new Error('net down'); };
     const s = createLocalMcp(store, { env, rerankFn });
     const r = (await call(s, 'recall', { query: 'rerank' })).structuredContent;

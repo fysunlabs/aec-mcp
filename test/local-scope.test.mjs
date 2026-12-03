@@ -29,7 +29,7 @@ test('T-P07 ①：flag on 且身份缺失 → scope_absent（recall/remember 均
   const handlers2 = createLocalHandlers(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '1' }, scope: async () => null });
   assert.equal(errCode(await handlers2.recall.handler({ query: 'x' })), 'scope_absent');
   // flag off：旧行为不变（R-001）——recall/remember 照常，无 scope 键
-  const off = createLocalHandlers(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node' } });
+  const off = createLocalHandlers(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0' } });
   const offRemember = parse(await off.remember.handler({ kind: 'episodic', summary: '旧路径' }));
   assert.equal(offRemember.code, 'remembered');
   assert.equal(offRemember.scope, undefined);
@@ -58,7 +58,7 @@ test('T-P07 ②：多工作区不串记忆——同库双身份跨租户/跨 use
 test('T-P07 ③：旧 unknown_owner 迁移确认——list(legacy) 只列不猜；claimLegacy 显式绑定后召回可见', async t => {
   const store = tempStore(t);
   // flag off 时代写入的旧记忆：无 scope link（unknown_owner 隔离区）
-  const legacyHandlers = createLocalHandlers(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node' } });
+  const legacyHandlers = createLocalHandlers(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0' } });
   const legacy = parse(await legacyHandlers.remember.handler({ kind: 'semantic', summary: '旧工作区的部署纪律' }));
   assert.equal(store.getScopeLink({ object_type: 'memory', object_id: legacy.memory_id }), null);
   // scoped 身份下默认不可见（unknown_owner 不注入）

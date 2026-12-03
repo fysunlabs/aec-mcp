@@ -83,8 +83,8 @@ function tempStore(t) {
 test('P0-7：AEC_MCP_LOCAL_SCOPE=1 时 remember 写 scope_link、recall 按租户过滤；flag off 旧行为逐字节', async t => {
   const store = tempStore(t);
   const scopeA = { tenant_id: 'ten_a', user_id: 'u1' };
-  // flag off（默认）：remember 不写链接（旧行为）
-  const offHandlers = createLocalHandlers(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node' } });
+  // flag off（AEC_MCP_LOCAL_SCOPE=0 kill switch）：remember 不写链接（旧行为）
+  const offHandlers = createLocalHandlers(store, { env: { AEC_MCP_LOCAL_MEMORY: 'node', AEC_MCP_LOCAL_SCOPE: '0' } });
   const offRemember = JSON.parse((await offHandlers.remember.handler({ kind: 'episodic', summary: '旧路径记忆' })).content[0].text);
   assert.equal(offRemember.code, 'remembered');
   assert.equal(offRemember.scope, undefined);
